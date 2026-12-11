@@ -55,11 +55,30 @@ Optional: `brew install mobai-app/tap/simslim` to slim every leased Simulator. S
 
 ### Claude Code
 
+Run the install, an update and a rollback **in your own terminal**, not through an agent: a broken hook blocks every Bash call, including the one an agent would use to fix it.
+
 ```bash
+# Keep the installed copies, so a rollback is one step (the first install has none).
+for f in ~/.local/bin/simlease ~/.local/share/simlease/hooks/simlease_guard.py ~/.claude/hooks/simlease_guard_claude.py; do
+  [ -f "$f" ] && cp -p "$f" "$f.bak"
+done
 ./scripts/install.sh --with-claude-hook
+# Check the hook: the first prints nothing, the second a "deny".
+echo '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | /usr/bin/python3 ~/.claude/hooks/simlease_guard_claude.py
+echo '{"tool_name":"Bash","tool_input":{"command":"adb shell input tap 1 2"}}' | /usr/bin/python3 ~/.claude/hooks/simlease_guard_claude.py
 ```
 
-This also installs the guard as `~/.claude/hooks/simlease_guard_claude.py`. Register it once in `~/.claude/settings.json`:
+Roll back (also in your own terminal):
+
+```bash
+for f in ~/.local/bin/simlease ~/.local/share/simlease/hooks/simlease_guard.py ~/.claude/hooks/simlease_guard_claude.py; do
+  [ -f "$f.bak" ] && mv "$f.bak" "$f"
+done
+```
+
+If the hook blocks everything and there is no backup, delete the SimLease entry from `~/.claude/settings.json` in an editor; Claude Code then runs without the guard until you install it again. Leases that are running keep working through an update: each one runs the copy of the CLI it started with.
+
+This also installs the guard as `~/.claude/hooks/simlease_guard_claude.py`. Register it once in `~/.claude/settings.json`. Use `/usr/bin/python3` (it ships with macOS): a bare `python3` is whatever comes first on the PATH, and a broken or missing Homebrew, pyenv or venv Python would make the hook fail on every call.
 
 ```json
 {
@@ -71,7 +90,7 @@ This also installs the guard as `~/.claude/hooks/simlease_guard_claude.py`. Regi
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/hooks/simlease_guard_claude.py\"",
+            "command": "/usr/bin/python3 \"$HOME/.claude/hooks/simlease_guard_claude.py\"",
             "timeout": 10,
             "statusMessage": "Checking device lease"
           }
@@ -352,20 +371,27 @@ The guard is a `PreToolUse` hook shared by Claude Code and Codex. It reads each 
 It reads a command the way the shell does, so a device word that only appears in text never blocks it. It splits the command into the simple commands the shell runs and checks only those:
 - comments, heredoc bodies (`cat > run.sh <<'EOF' … EOF`), commit messages, `echo` text and redirect targets are text, not commands;
 - the arguments of commands that only read or write text and files (`echo`, `cat`, `grep`, `rg`, `sed`, `git`, `gh`, `python3`, `ls`, `tail`, `pgrep`, …) are text too;
-- `sh -c '…'`, `eval`, `ssh host '…'`, `xargs`, `find -exec`, `env`, `sudo`, `timeout`, `nohup`, `if`/`while`/`(…)`/`{ …; }`, and `$(…)`, backticks and `<(…)` anywhere (also inside quotes and unquoted heredocs) are looked inside, because the shell runs them;
+- `sh -c '…'`, `eval`, `ssh host '…'`, `xargs`, `find -exec`, `env`, `sudo`, `timeout`, `nohup`, `if`/`while`/`(…)`/`{ …; }`, function bodies (`f() { …; }`, `function f { …; }`), and `$(…)`, backticks and `<(…)` anywhere (also inside quotes, `${A:-$(…)}` and unquoted heredocs) are looked inside, because the shell runs them;
 - a heredoc, here-string or `echo` piped into a shell (`bash <<EOF`, `cat <<EOF | sh`) is read as commands;
+- a script the same command line writes and then runs (`cat > r.sh <<'EOF' … EOF` then `bash r.sh`, `./r.sh` or `. r.sh`) is read as commands;
+- inline code (`python3 -c`, a heredoc fed to `python3 -`, `node -e`, `ruby -e`, `perl -e`, `php -r`, an `awk` program, `osascript -e`) is matched as raw text, but only when it can start a program (`subprocess`, `os.system`, `child_process`, `system(…)`, backticks, `do shell script`): code that only edits a file or prints a device command passes;
+- variables set earlier in the same command line are filled in (`DEST='platform=iOS Simulator,…'; xcodebuild -destination "$DEST"`);
+- `(( x << 2 ))` and `$(( … << … ))` are arithmetic, not heredocs;
 - a `pkill`/`killall` pattern names a command, it doesn't run one: only the "every device" rules below judge it;
 - a command split over lines with a trailing `\` is one line. A command with an open quote is read as raw text, as before.
+
+A lease covers only the command that runs through `simlease exec`: in `simlease exec … -- true; xcrun simctl boot X` the second command is still blocked. A lease through a variable (`E="simlease exec --token-file t --"; $E adb …`) or a function of the same command line (`X() { simlease exec --token-file t -- "$@"; }; X adb …`, or `sh -c "$1"` in its body) counts.
 
 If the guard fails or runs out of time (3 s), it blocks a command that could touch a device and lets every other command through.
 
 **Needs a lease.** These are blocked unless they run through `simlease exec`:
-- `xcrun simctl`
+- `xcrun simctl` (also `xcrun --sdk iphonesimulator simctl`)
 - `xcodebuild` aimed at a Simulator: `platform=iOS Simulator`, or `-destination id=` with a Simulator UDID or a shell variable, or a test run with `-sdk iphonesimulator`. A physical device's UDID passes, and so do builds that need no Simulator (`generic/platform=iOS Simulator`, `-sdk iphonesimulator build`) and `-showBuildSettings`, `-showsdks`, `-list`, `-version`.
 - `serve-sim`
-- `flutter` aimed at a Simulator UDID
+- `flutter run|drive|test|install|attach|logs|screenshot -d` aimed at a Simulator UDID, an emulator, or a shell variable (`-d "$SIMULATOR_UDID"` outside the lease); inside a lease use `-d "$SIMULATOR_UDID"` or `-d "$ANDROID_SERIAL"`
 - emulator boots
 - `adb` or `flutter` aimed at an emulator
+- `adb -s "$VAR"` (a serial the guard can't read)
 - `adb` device commands with no target
 - Simulator MCP calls that don't name a leased UDID
 
@@ -373,7 +399,8 @@ If the guard fails or runs out of time (3 s), it blocks a command that could tou
 - `simctl … all` and `simctl … booted`, also after global options such as `--set testing` (`simctl --set testing delete all` deletes every agent's running test clones)
 - simslim commands that change a device: `on`, `off`, `watch`, `clone`, `repair-clone`, `erase`, `delete`, `disk-clean`, `boot`, `shutdown`, `rename`. Global options before the command, a full path, quotes and `$(which simslim)` don't get past it. `watch` slims every Simulator as it boots, other agents' too; `repair-clone` can keep another agent's Simulator shut down.
 - `killall` of Simulators or emulators
-- a `pkill` that doesn't name a port or serial
+- a `pkill` of Simulators, emulators or flutter (`pkill -f flutter`, `pkill -f qemu`), and `kill $(pgrep -f …)` or `pgrep -f … | xargs kill` of the same, unless the pattern names a port, serial, UDID (its first 8 hex digits are enough) or path (your worktree, a `--pid-file`; not the emulator's or Flutter's own path). `kill -USR1`/`-USR2` (flutter's reload and restart) pass
+- `flutter … -d all` and `-d "<device name>"`: several agents' Simulators share names
 - `adb kill-server`
 
 **Always allowed:**
@@ -385,7 +412,7 @@ If the guard fails or runs out of time (3 s), it blocks a command that could tou
 - a `pkill -f` that names your own run (`pkill -f "flutter run -d emulator-5560"`)
 - physical devices addressed with `adb -s <serial>`
 
-The guard doesn't read scripts: a script file, `python3 -c` code or a Python heredoc that runs `simctl` passes unchecked. A script given device commands as its arguments (`./sim.sh "xcrun simctl io …"`) is still blocked: run it through `simlease exec`.
+Known gaps: the guard doesn't read script files it didn't see written in the same command line, Python modules (`python3 -m`), or code that builds a device command from pieces (`["adb", "-s", serial, …]` with the serial in a variable). Tool wrappers that drive devices themselves pass unchecked: `fastlane`, `expo run:ios`, `npx react-native run-ios`, `maestro`, `./gradlew connectedAndroidTest`. Run them through `simlease exec`. A script given device commands as its arguments (`./sim.sh "xcrun simctl io …"`) is still blocked: run it through `simlease exec`.
 
 `scripts/guard-replay.py` replays every command the guard blocked in this Mac's Claude Code chats against the installed guard and this checkout's, and lists what changed. The chats stay on the Mac.
 

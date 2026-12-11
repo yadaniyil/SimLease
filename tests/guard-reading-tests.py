@@ -94,6 +94,135 @@ PASS = [
     "UDID=$(simlease exec --token-file t -- sh -c 'echo $SIMULATOR_UDID')",
 ]
 
+# Review round 2026-12-11: commands that must still pass after the new rules.
+PASS_2 = [
+    # A script written and run in the same call, inside the lease, or harmless.
+    "cat > /tmp/r.sh <<'EOF'\nxcrun simctl boot \"$SIMULATOR_UDID\"\nEOF\nsimlease exec --token-file t -- bash /tmp/r.sh",
+    "cat > /tmp/r.sh <<'EOF'\necho hi\nEOF\nbash /tmp/r.sh",
+    "cat > r.sh <<'EOF'\nxcrun simctl boot " + SIM + "\nEOF\nbash other.sh",
+    # Inline code that starts no program, or no device program, or runs inside the lease.
+    "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['git', 'status'])\nEOF",
+    "python3 -c \"import subprocess; subprocess.run(['xcrun', 'simctl', 'list', 'devices'])\"",
+    "awk '{print $1}' notes.md",
+    "awk '/xcrun simctl boot/ {n++} END {print n}' run.log",
+    "node -e \"console.log(require('fs').readFileSync('a').toString().includes('adb shell'))\"",
+    "ruby -e 'puts \"xcrun simctl boot later\"'",
+    "simlease exec --token-file t -- python3 -c \"import subprocess; subprocess.run(['adb', 'shell', 'input', 'tap', '1', '2'])\"",
+    # ${...}, functions and arithmetic with nothing device-related.
+    "echo ${A:-$(date)}",
+    "echo \"${HOME}/x ${A:-default}\"",
+    "function f { echo hi; }; f",
+    "f() { git status; }; f",
+    "(( x = 1 << 2 ))\necho \"$x\"",
+    "echo $(( 1 << 2 ))",
+    # Each command has its lease, or needs none.
+    "simlease exec --token-file t -- xcrun simctl boot \"$SIMULATOR_UDID\"; xcrun simctl list devices",
+    "simlease exec --token-file t -- adb shell getprop; git status",
+    # xcrun options, flutter targets that are not another agent's device.
+    "xcrun --sdk iphonesimulator simctl list devices",
+    "flutter run -d macos",
+    "flutter run -d chrome --web-port 8080",
+    "fvm flutter run -d macos",
+    "flutter run -d R58M12ABCDE",
+    "flutter test test/widget_test.dart",
+    "simlease exec --token-file t -- sh -c 'flutter run -d \"$SIMULATOR_UDID\"'",
+    "simlease exec --token-file t -- sh -c 'flutter run -d \"$ANDROID_SERIAL\" --debug'",
+    # adb aimed at the lease's serial inside it, or at a phone.
+    "simlease exec --token-file t -- adb -s \"$ANDROID_SERIAL\" shell getprop",
+    "PHONE=R58M12ABCDE; adb -s \"$PHONE\" install app.apk",
+    # Destinations set in the same call that need no Simulator.
+    "DEST='generic/platform=iOS Simulator'; xcodebuild -scheme App -destination \"$DEST\" build",
+    "DEST=\"id=00008140-0004496C2288801C\"; xcodebuild -scheme App -destination \"$DEST\" test",
+    # Kills aimed at one run: a path, a serial or a port in the pattern.
+    "pkill -f \"flutter_tools.snapshot run.*--pid-file /tmp/simlease/runs/abc/flutter.pid\"",
+    "pkill -f \"$PWD/build/ios.*flutter\"",
+    "kill $(cat /tmp/run/flutter.pid)",
+    "kill $(pgrep -f 'flutter run -d emulator-5560')",
+    "kill $(pgrep -f \"qemu-system.* -port 5562\")",
+    "pgrep -f qemu | wc -l",
+    # From the 2026-11/12 chat replay: the lease through a variable or a function.
+    "E=\"simlease exec --token-file /tmp/t/emu.token --\"; $E adb shell input tap 540 1123",
+    "X() { timeout 60 simlease exec --token-file $S/emu.token -- \"$@\"; }; X adb shell input tap 540 1087",
+    "ex() { simlease exec --token-file $S/emu2.token -- sh -c \"$1\"; }\nex \"adb shell wm density 480\"",
+    "cat > $S/ad.sh <<'EOF'\n#!/bin/zsh\nX() { simlease exec --token-file $S/emu.token -- \"$@\"; }\n"
+    "X adb exec-out screencap -p > \"$2\"\nEOF\nchmod +x $S/ad.sh; $S/ad.sh shot a.png",
+    # Kills aimed at one run: a relative worktree path, a UDID's first digits, a reload signal.
+    "pkill -f \"flutter.*t-565-onnx-vendor/build/t565-emptycache-sim\"",
+    "pkill -f \"flutter_tools.snapshot run -d 542F1DE9\"",
+    "pkill -f \"flamez-flutter-app-wt/intake/flamez-supabase/local\"",
+    "pkill -f 'firebase emulators:start --only hosting --project demo-app'",
+    "kill -USR1 \"$(pgrep -f 'flutter_tools.snapshot run' | head -1)\"",
+    "pgrep -f \"t-586-fast-rips/flutter/app/.dart_tool\" | xargs -r kill",
+    # A Python edit whose new text runs adb: the text is in triple quotes.
+    "python3 - <<'EOF'\np='run.py'; s=open(p).read()\na=\"\"\"    await asyncio.sleep(2)\"\"\"\n"
+    "b=\"\"\"    subprocess.run(['adb', 'shell', 'input', 'swipe', '540', '1400', '540', '900'])\"\"\"\n"
+    "s=s.replace(a, b); open(p, 'w').write(s)\nEOF",
+    "xcrun simctl --version >/dev/null 2>&1",
+]
+
+BLOCK_2 = [
+    # A heredoc (or echo) writes a script and the same call runs it.
+    "cat > /tmp/r.sh <<'EOF'\nxcrun simctl boot " + SIM + "\nEOF\nbash /tmp/r.sh",
+    "cat > /tmp/r.sh <<'EOF'\nadb shell input tap 1 2\nEOF\nsh /tmp/r.sh",
+    "cat > $S/r.sh <<'EOF'\nxcrun simctl boot " + SIM + "\nEOF\nchmod +x $S/r.sh && $S/r.sh",
+    "cat <<'EOF' > r.sh\nxcrun simctl boot " + SIM + "\nEOF\n./r.sh",
+    "tee r.sh <<'EOF' >/dev/null\nxcrun simctl boot " + SIM + "\nEOF\n. ./r.sh",
+    "echo 'xcrun simctl boot " + SIM + "' > r.sh; sh r.sh",
+    "cat > /tmp/r.py <<'EOF'\nimport subprocess\nsubprocess.run(['xcrun', 'simctl', 'boot', '" + SIM + "'])\nEOF\n"
+    "python3 /tmp/r.py",
+    # Inline code that runs a device command.
+    "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['xcrun', 'simctl', 'boot', '" + SIM + "'])\nEOF",
+    "python3 -c \"import os; os.system('adb shell input tap 1 2')\"",
+    "node -e \"require('child_process').execSync('xcrun simctl boot " + SIM + "')\"",
+    "ruby -e 'system(\"adb shell input tap 1 2\")'",
+    "perl -e 'system(\"xcrun simctl boot " + SIM + "\")'",
+    "awk 'BEGIN{system(\"xcrun simctl boot " + SIM + "\")}'",
+    "echo \"import subprocess; subprocess.run('adb shell pm list packages', shell=True)\" | python3",
+    "osascript -e 'do shell script \"xcrun simctl boot " + SIM + "\"'",
+    # $(...) and backticks inside ${...}.
+    "echo ${A:-$(xcrun simctl boot " + SIM + ")}",
+    "echo \"${A:-`adb shell getprop`}\"",
+    # Function bodies.
+    "function f { xcrun simctl boot " + SIM + "; }",
+    "f() { adb shell input tap 1 2; }; f",
+    "function g() {\n  xcrun simctl boot " + SIM + "\n}\ng",
+    # Arithmetic `<<` is no heredoc: the next line is still read.
+    "(( x = 1 << 2 ))\nxcrun simctl boot " + SIM,
+    "y=$(( 1 << 4 ))\nadb shell input tap 1 2",
+    "echo \"$(( 1 << 2 ))\"; xcrun simctl boot " + SIM,
+    # One command in the lease doesn't cover the next.
+    "simlease exec --token-file t -- true; xcrun simctl boot " + SIM,
+    "simlease exec --token-file t -- true && adb shell input tap 1 2",
+    # Old gaps.
+    "xcrun --sdk iphonesimulator simctl boot " + SIM,
+    "xcrun -sdk iphonesimulator simctl install " + SIM + " app.app",
+    "flutter run -d all",
+    "flutter run -d \"iPhone 17 Pro\"",
+    "flutter drive -d iPhone --target=test_driver/app.dart",
+    "simlease exec --token-file t -- flutter run -d all",
+    "simlease exec --token-file t -- flutter run -d 'iPhone 17'",
+    "flutter run -d \"$SIMULATOR_UDID\"",
+    "flutter run -d \"$DEVICE\"",
+    "adb -s \"$SERIAL\" shell input tap 1 2",
+    "adb -s $(adb devices | awk 'NR==2{print $1}') shell getprop",
+    "DEST=\"platform=iOS Simulator,id=" + SIM + "\"; xcodebuild test -scheme App -destination \"$DEST\"",
+    "DEST='platform=iOS Simulator,name=iPhone 17'\nxcodebuild -scheme App -destination \"$DEST\" test",
+    "pkill -f flutter",
+    "pkill -f 'flutter run'",
+    "pkill -9 -f qemu",
+    "kill $(pgrep -f qemu)",
+    "kill -9 $(pgrep -f 'flutter run')",
+    "kill `pgrep -f Simulator`",
+    "pgrep -f qemu-system | xargs kill -9",
+    # Companions of the replay cases: no lease in the function, a tool's own path, a real kill.
+    "X() { echo \"$@\"; }; X adb shell input tap 1 2",
+    "E=\"timeout 60\"; $E adb shell input tap 1 2",
+    "pkill -f \"/Users/me/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64\"",
+    "kill -9 \"$(pgrep -f 'flutter_tools.snapshot run' | head -1)\"",
+    "pgrep -f 'flutter run' | xargs kill",
+    "flutter --verbose run -d all",
+]
+
 # Commands that touch a device without a lease: both guards block them.
 BLOCK = [
     "xcrun simctl boot " + SIM,
@@ -154,6 +283,9 @@ BLOCK = [
     # An open quote: read raw, as before.
     "xcrun simctl boot " + SIM + " \"unterminated",
 ]
+
+PASS += PASS_2
+BLOCK += BLOCK_2
 
 # Only the Claude Code wrapper has the flutter-on-a-Simulator rule.
 CLAUDE_BLOCK = [

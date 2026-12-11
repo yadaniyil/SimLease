@@ -71,7 +71,8 @@ Simulators listed in `~/.config/simlease/pinned` hold a sign-in or seeded media.
 ## Be a good neighbour
 
 - If every device is leased, wait (`--wait`) or do other work. Never take over another lease, and never stop a device you didn't lease.
-- Never run commands that hit every device: `simctl … all` (`simctl --set testing delete all` deletes other agents' test clones mid-run), `killall Simulator`, `killall qemu-system…`, a `pkill` without your port or serial, or `adb kill-server`.
+- Never run commands that hit every device: `simctl … all` (`simctl --set testing delete all` deletes other agents' test clones mid-run), `killall Simulator`, `killall qemu-system…`, a `pkill` (or `kill $(pgrep …)`) of Simulators, emulators or flutter without your port, serial or worktree path, `flutter … -d all` or `-d "<device name>"`, or `adb kill-server`.
+- One `simlease exec` covers only its own command: put every device command of a line inside it.
 - Devices keep other projects' apps and data. Install your own build. Never rely on data you didn't create, and never wipe it.
 - Give local servers and helpers their own ports. A `pkill -f` pattern must name your worktree path or your device serial.
 - Sub-agents that run in parallel each take their own lease and their own scratch folder. They never share token files, logs or build settings.

@@ -51,7 +51,7 @@ GENERIC_SIMULATOR_DESTINATION = re.compile(r"generic/platform\s*=\s*iOS\s+Simula
 SIMULATOR_SDK = re.compile(r"iphonesimulator", re.IGNORECASE)
 XCODEBUILD_TEST_ACTION = re.compile(r"(?:^|\s)(?:test|test-without-building)(?=\s|$)")
 # A command run with only --help prints help and touches nothing.
-HELP_OPTION = re.compile(r"(?:^|\s)(?:--help|-help)(?=\s|$)")
+HELP_OPTION = re.compile(r"(?:^|\s)(?:--help|-help|--version)(?=\s|$)")
 SIMLEASE_EXEC_PATTERN = re.compile(r"(?:^|[\s/'\"(])(?:simlease|scripts/simlease)\s+exec\s+--token\b")
 # Read-only text searches may name device commands in their arguments, as in
 # `grep -rn "xcrun simctl" .`. The command reader below drops their arguments,
@@ -99,11 +99,46 @@ SIMSLIM_READ_ONLY_HINT = (
 # agent's). Physical devices named with `adb -s <serial>` pass.
 ANDROID_DEVICE_PATTERN = re.compile(
     r"(?:(?:^|[\s;&|(/'\"])emulator\s+(?:-avd\b|@)"
-    r"|\badb(?![\w.-])[^\n;&|]*?(?:-s\s+['\"]?emulator-\d+|\s-e\b)"
+    r"|\badb(?![\w.-])[^\n;&|]*?(?:-s\s+['\"]?(?:emulator-\d+|[$`])|\s-e\b)"
     r"|\bflutter\s+(?:run|drive|install|test|attach)\b[^\n;&|]*?-d\s+['\"]?emulator-\d+"
     r"|\badb\s+(?:shell|install|install-multiple|uninstall|push|pull|logcat|emu|reboot|root|unroot"
     r"|exec-out|exec-in|forward|reverse|wait-for-device|bugreport|remount)\b)"
 )
+# Processes every agent runs: Simulators, emulators, `flutter run`. Not
+# `flutter:V` (a logcat tag), `flamez-flutter-app` or `…/flutter/app` (names, paths).
+DEVICE_PROCESSES = re.compile(
+    r"\b(?:Simulator|CoreSimulator|qemu[\w-]*|emulator)\b|(?<![\w./-])flutter(?:_tools)?(?![\w:/-])"
+)
+# A kill pattern aimed at one run names its port, serial or Simulator UDID (its
+# first 8 hex digits do), or a path: a worktree, a --pid-file, a project file.
+KILL_NARROWED = re.compile(r"-port\s+\d+|emulator-\d+|\b[0-9A-Fa-f]{8}\b|:\d{4,5}\b")
+PATH_IN_PATTERN = re.compile(r"[^\s\"'()|]*[\w.~@-]/[\w.@-][^\s\"'()|]*")
+# Paths of the tools themselves (the SDK's emulator, Flutter's dart) match every agent's run.
+TOOL_PATH = re.compile(r"emulator|qemu|Simulator|/sdk/|dart-sdk|flutter/bin", re.IGNORECASE)
+# Signals that don't end a process: flutter run reloads on USR1 and restarts on USR2.
+HARMLESS_SIGNAL = re.compile(r"(?:^|\s)-(?:s\s+)?(?:SIG)?(?:USR1|USR2|INFO|WINCH|0)\b", re.IGNORECASE)
+
+
+def kill_pattern_hits_everyone(pattern: str) -> bool:
+    """Whether a pkill/pgrep pattern matches device processes of every agent."""
+    if not DEVICE_PROCESSES.search(pattern) or KILL_NARROWED.search(pattern):
+        return False
+    return not any(not TOOL_PATH.search(path) for path in PATH_IN_PATTERN.findall(pattern))
+
+
+class _KillPattern:
+    """A hazard for kills: group 1 holds kill's options, group 2 the pattern."""
+
+    def __init__(self, pattern: re.Pattern) -> None:
+        self.pattern = pattern
+
+    def search(self, text: str) -> re.Match | None:
+        for match in self.pattern.finditer(text):
+            if not HARMLESS_SIGNAL.search(match.group(1)) and kill_pattern_hits_everyone(match.group(2)):
+                return match
+        return None
+
+
 # Commands that break devices other agents hold, even from inside a lease.
 SHARED_DEVICE_HAZARDS = (
     (
@@ -132,10 +167,16 @@ SHARED_DEVICE_HAZARDS = (
         "Release your lease instead (`simlease release`).",
     ),
     (
-        re.compile(r"\bpkill\b(?![^\n;&|]*(?:-port\s+\d+|emulator-\d+|[0-9A-F]{8}-[0-9A-F]{4}))"
-                   r"[^\n;&|]*\b(?:Simulator|CoreSimulator|qemu[\w-]*|emulator)\b"),
-        "SimLease blocked a `pkill` that matches every Simulator or emulator. Name your own "
-        "port or serial, or release your lease instead.",
+        _KillPattern(re.compile(r"\bpkill\b()([^\n;&|]*)")),
+        "SimLease blocked a `pkill` that matches every Simulator, emulator or flutter run: other agents "
+        "run them too. Put your own serial, port, UDID or worktree path in the pattern, or release your "
+        "lease (`simlease stop` ends a `simlease run`).",
+    ),
+    (
+        _KillPattern(re.compile(r"\bkill\b([^\n;&|]*?)(?:\$\(|`)\s*pgrep\b([^\n)`]*)")),
+        "SimLease blocked a kill of everything `pgrep` finds for Simulator, emulator or flutter: other "
+        "agents run them too. Put your own serial, port, UDID or worktree path in the pattern, or release "
+        "your lease (`simlease stop` ends a `simlease run`).",
     ),
     (
         re.compile(r"\badb\b[^\n;&|]*\bkill-server\b"),
@@ -166,11 +207,19 @@ LOOKS_LIKE_DEVICE = re.compile(
 #   git, grep, sed, python3, ...) are dropped;
 # - `sh -c '...'`, `eval`, `ssh host '...'`, `xargs`, `find -exec`, `env`,
 #   `sudo`, `timeout` and the like are looked inside, and so are `$(...)`,
-#   backticks and <(...) wherever they appear, since the shell runs them;
-# - a heredoc or here-string fed to a shell is read as commands;
-# - `simlease exec ... -- COMMAND` marks COMMAND as running inside a lease.
+#   backticks and <(...) wherever they appear (also inside ${...}), since the
+#   shell runs them; so are function bodies. `(( x << 2 ))` is arithmetic;
+# - a heredoc or here-string fed to a shell is read as commands, and so is a
+#   script the same call writes (`cat > r.sh <<EOF`, `echo ... > r.sh`) and runs;
+# - inline code (python3 -c, a heredoc fed to python3, node -e, ruby -e,
+#   perl -e, awk, osascript -e) is matched raw, but only when it can start a
+#   program (subprocess, system(...), ...);
+# - variables the call sets are filled in (`DEST=...; xcodebuild -destination "$DEST"`);
+# - `simlease exec ... -- COMMAND` marks COMMAND as running inside a lease, and
+#   only COMMAND: each line keeps its own `leased` flag. A variable holding
+#   `simlease exec ... --`, or a function that runs "$@" through it, counts too.
 # A command the reader can't read (an open quote) is matched raw, as before.
-# Scripts (a script file, python3 -c, a python heredoc) stay out of view.
+# Script files the call didn't write, and python3 -m, stay out of view.
 
 
 class Unreadable(Exception):
@@ -196,7 +245,7 @@ TEXT_COMMANDS = {
     "defaults", "plistbuddy", "md5", "shasum", "sha256sum", "base64", "xxd", "hexdump", "od", "strings",
     "zip", "unzip", "tar", "gzip", "gunzip", "xz", "pbcopy", "pbpaste", "say", "mdfind", "mdls", "xattr",
     "sqlite3", "mktemp", "seq", "nproc", "launchctl", "wait-for", "remind", "transcribe", "man",
-    "code", "cursor", "source", ".", "for", "select", "case", "function",
+    "code", "cursor", "source", ".", "for", "select", "case",
 }
 # Words that start or end a compound command; the command after them is read.
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "fi", "done", "esac", "coproc"}
@@ -226,6 +275,35 @@ HEREDOC_START = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([^\s;
 MAX_DEPTH = 8
 
 
+def _closing_arithmetic(source: str, index: int) -> int | None:
+    """The index past the `))` of `((...))` or `$((...))` whose text starts at index.
+
+    None when the parentheses don't close with `))` (then they are subshells).
+    Arithmetic has no heredocs: `(( x << 2 ))` shifts.
+    """
+    depth = 0
+    position = index
+    while position < len(source):
+        char = source[position]
+        if char == "\\":
+            position += 2
+        elif source.startswith("$(", position) and not source.startswith("$((", position):
+            position = _closing_paren(source, position + 2)[1]
+        elif char == "`":
+            position = _closing_backtick(source, position + 1)[1]
+        elif char == "(":
+            depth += 1
+            position += 1
+        elif char == ")":
+            if depth == 0:
+                return position + 2 if source.startswith("))", position) else None
+            depth -= 1
+            position += 1
+        else:
+            position += 1
+    return None
+
+
 def _skip_double_quoted(source: str, index: int) -> int:
     """Index just past the `"` that closes the string starting at index."""
     while index < len(source):
@@ -234,6 +312,8 @@ def _skip_double_quoted(source: str, index: int) -> int:
             index += 2
         elif char == '"':
             return index + 1
+        elif source.startswith("$((", index) and _closing_arithmetic(source, index + 3) is not None:
+            index = _closing_arithmetic(source, index + 3)
         elif source.startswith("$(", index):
             index = _closing_paren(source, index + 2)[1]
         elif char == "`":
@@ -287,6 +367,9 @@ def _closing_paren(source: str, index: int) -> tuple[str, int]:
         elif char == "#" and (position == index or source[position - 1] in " \t\n;&|("):
             newline = source.find("\n", position)
             position = len(source) if newline < 0 else newline
+        elif source.startswith(("((", "$(("), position) and _closing_arithmetic(
+                source, position + (3 if char == "$" else 2)) is not None:
+            position = _closing_arithmetic(source, position + (3 if char == "$" else 2))
         elif source.startswith("<<", position) and not source.startswith("<<<", position):
             match = HEREDOC_START.match(source, position)
             if match:
@@ -311,12 +394,44 @@ def _closing_paren(source: str, index: int) -> tuple[str, int]:
     raise Unreadable
 
 
-def _closing_brace(source: str, index: int) -> int:
+def _closing_brace(source: str, index: int, subs: list[str] | None = None) -> int:
+    """The index past the `}` of `${...}` whose text starts at index.
+
+    The shell runs `$(...)` and backticks inside it (`${A:-$(cmd)}`): they go to subs.
+    """
     depth = 1
     while index < len(source):
         char = source[index]
         if char == "\\":
             index += 2
+            continue
+        if char == "'":
+            end = source.find("'", index + 1)
+            if end < 0:
+                raise Unreadable
+            index = end + 1
+            continue
+        if char == '"':
+            end = _skip_double_quoted(source, index + 1)
+            if subs is not None:
+                subs.extend(substitutions_in_text(source[index + 1:end - 1]))
+            index = end
+            continue
+        if source.startswith("$((", index) and _closing_arithmetic(source, index + 3) is not None:
+            end = _closing_arithmetic(source, index + 3)
+            if subs is not None:
+                subs.extend(substitutions_in_text(source[index + 3:end - 2]))
+            index = end
+            continue
+        if source.startswith("$(", index):
+            inner, index = _closing_paren(source, index + 2)
+            if subs is not None:
+                subs.append(inner)
+            continue
+        if char == "`":
+            inner, index = _closing_backtick(source, index + 1)
+            if subs is not None:
+                subs.append(inner)
             continue
         if char == "{":
             depth += 1
@@ -336,6 +451,12 @@ def substitutions_in_text(text: str) -> list[str]:
         while index < len(text):
             if text[index] == "\\":
                 index += 2
+            elif text.startswith("$((", index) and _closing_arithmetic(text, index + 3) is not None:
+                end = _closing_arithmetic(text, index + 3)
+                found.extend(substitutions_in_text(text[index + 3:end - 2]))
+                index = end
+            elif text.startswith("${", index):
+                index = _closing_brace(text, index + 2, found)
             elif text.startswith("$(", index):
                 inner, index = _closing_paren(text, index + 2)
                 found.append(inner)
@@ -390,6 +511,15 @@ class _Lexer:
             return None
         if source.startswith(("<(", ">("), self.index):
             return ("word", self._word())
+        if source.startswith("((", self.index):
+            # An arithmetic command: `(( x << 2 ))` shifts, it starts no heredoc.
+            end = _closing_arithmetic(source, self.index + 2)
+            if end is not None:
+                word = _Word()
+                word.parts.append(":")
+                word.subs.extend(substitutions_in_text(source[self.index + 2:end - 2]))
+                self.index = end
+                return ("word", word)
         for operator in OPERATORS:
             if source.startswith(operator, self.index):
                 self.index += len(operator)
@@ -454,13 +584,18 @@ class _Lexer:
                 self.index = end + 1
             elif source.startswith('$"', self.index):
                 self.index += 1
+            elif source.startswith("$((", self.index) and _closing_arithmetic(source, self.index + 3) is not None:
+                end = _closing_arithmetic(source, self.index + 3)
+                word.subs.extend(substitutions_in_text(source[self.index + 3:end - 2]))
+                word.parts.append(source[self.index:end])
+                self.index = end
             elif source.startswith("$(", self.index):
                 inner, end = _closing_paren(source, self.index + 2)
                 word.subs.append(inner)
                 word.parts.append(source[self.index:end])
                 self.index = end
             elif source.startswith("${", self.index):
-                end = _closing_brace(source, self.index + 2)
+                end = _closing_brace(source, self.index + 2, word.subs)
                 word.parts.append(source[self.index:end])
                 self.index = end
             elif char == "`":
@@ -486,13 +621,18 @@ class _Lexer:
                 elif following != "\n":
                     word.parts.append(source[index:index + 2])
                 index += 2
+            elif source.startswith("$((", index) and _closing_arithmetic(source, index + 3) is not None:
+                end = _closing_arithmetic(source, index + 3)
+                word.subs.extend(substitutions_in_text(source[index + 3:end - 2]))
+                word.parts.append(source[index:end])
+                index = end
             elif source.startswith("$(", index):
                 inner, end = _closing_paren(source, index + 2)
                 word.subs.append(inner)
                 word.parts.append(source[index:end])
                 index = end
             elif source.startswith("${", index):
-                end = _closing_brace(source, index + 2)
+                end = _closing_brace(source, index + 2, word.subs)
                 word.parts.append(source[index:end])
                 index = end
             elif char == "`":
@@ -574,6 +714,10 @@ def _unwrap(argv: list[str]) -> list[str]:
         if word in KEYWORDS or ASSIGNMENT.match(word):
             index += 1
             continue
+        if word == "function":
+            # `function f { ...; }`: the body after the name is commands.
+            index += 2
+            continue
         name = _name(word)
         if name not in WRAPPERS:
             break
@@ -654,16 +798,141 @@ def _line(argv: list[str]) -> str:
     return " ".join(words)
 
 
+def _xcrun_tool_index(argv: list[str]) -> int:
+    """Where the tool starts in `xcrun [--sdk X] [--toolchain Y] [-v] TOOL ...` (len(argv) if none)."""
+    index = 1
+    while index < len(argv) and argv[index].startswith("-"):
+        index += 2 if argv[index] in ("--sdk", "-sdk", "--toolchain", "-toolchain") else 1
+    return index
+
+
 def _tool(argv: list[str]) -> str:
     """The program a command runs: `xcrun xcodebuild` and `xcrun --sdk X simctl` name the tool after xcrun."""
     name = _name(argv[0])
     if name == "xcrun":
-        index = 1
-        while index < len(argv) and argv[index].startswith("-"):
-            index += 2 if argv[index] in ("--sdk", "-sdk", "--toolchain", "-toolchain") else 1
+        index = _xcrun_tool_index(argv)
         if index < len(argv):
             return _name(argv[index])
     return name
+
+
+def _without_xcrun_options(argv: list[str]) -> list[str]:
+    """`xcrun --sdk iphonesimulator simctl boot X` reads as `xcrun simctl boot X`."""
+    if argv and _name(argv[0]) == "xcrun":
+        index = _xcrun_tool_index(argv)
+        if 1 < index < len(argv):
+            return [argv[0], *argv[index:]]
+    return argv
+
+
+# Inline code of interpreters (python3 -c, node -e, a heredoc fed to python3,
+# an awk program): the guard can't read the language, so it matches the code's
+# text against the device patterns, the way it read every command before. Only
+# code that can start a program counts: code that edits a file or prints text
+# naming a device command passes.
+CODE_RUNS_A_PROGRAM = {
+    "python": re.compile(
+        r"\bsubprocess\b|\bos\s*\.\s*(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\b|\bpty\s*\.\s*spawn"
+        r"|create_subprocess_|\bpexpect\b|\bcommands\s*\.\s*getoutput|\bplumbum\b"
+    ),
+    "node": re.compile(
+        r"child_process|\bexec(?:Sync|File|FileSync)?\s*\(|\bspawn(?:Sync)?\s*\(|\bfork\s*\("
+        r"|Bun\s*\.\s*spawn|Deno\s*\.\s*(?:run|Command)|\$`"
+    ),
+    "ruby": re.compile(r"\bsystem\b|\bexec\b|`|%x|\bIO\s*\.\s*popen|\bOpen3\b|\bspawn\b|\bPTY\b"),
+    "perl": re.compile(r"\bsystem\b|\bexec\b|`|\bqx\b|\bopen\d?\s*\(?[^;]*\|"),
+    "php": re.compile(r"shell_exec|\bsystem\s*\(|\bexec\s*\(|passthru|proc_open|\bpopen\s*\(|`"),
+    "awk": re.compile(r"\bsystem\s*\(|\|\s*getline|\bprintf?\b[^;}]*\|"),
+    "osascript": re.compile(r"do\s+shell\s+script", re.IGNORECASE),
+}
+INTERPRETER_FAMILIES = {
+    "node": "node", "nodejs": "node", "bun": "node", "deno": "node", "ruby": "ruby", "perl": "perl",
+    "php": "php", "awk": "awk", "gawk": "awk", "nawk": "awk", "mawk": "awk", "osascript": "osascript",
+}
+# Options that take a value, per interpreter: their value is not the script.
+INTERPRETER_VALUE_OPTIONS = {
+    "python": {"-W", "-X", "-Q", "-m"},
+    "node": {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+             "--input-type", "--env-file"},
+    "ruby": {"-r", "-I", "-C", "-E", "--encoding"},
+    "perl": {"-I", "-M", "-m", "-x"},
+    "php": {"-c", "-d", "-z"},
+    "awk": {"-F", "-v", "-i", "-l", "--include", "--load", "--assign", "--field-separator"},
+    "osascript": {"-l", "-s"},
+}
+
+
+def _family(name: str) -> str | None:
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?|pypy\d*", name):
+        return "python"
+    return INTERPRETER_FAMILIES.get(name)
+
+
+def _inline_code(family: str, args: list[str], stdin_scripts: list[str], scripts: dict[str, str]) -> list[str]:
+    """The code an interpreter runs from its arguments, stdin or a script this call wrote."""
+    code: list[str] = []
+    valued = INTERPRETER_VALUE_OPTIONS.get(family, set())
+    index = 0
+    if family == "node" and args[:1] == ["eval"]:  # deno eval CODE
+        return args[1:2]
+    while index < len(args):
+        option = args[index]
+        following = args[index + 1] if index + 1 < len(args) else ""
+        if option == "--":
+            index += 1
+            break
+        if option == "-":
+            return code + stdin_scripts
+        if family == "python" and option == "-m":
+            return code  # a module: out of view, like a script file
+        if family == "awk" and option in ("-f", "--file"):
+            return code + [scripts.get(_script_key(following), "")]
+        if family == "awk" and option in ("-e", "--source"):
+            code.append(following)
+            index += 2
+            continue
+        if family == "node" and option in ("-e", "--eval", "-p", "--print"):
+            return code + [following]
+        if family == "node" and option.startswith(("--eval=", "--print=")):
+            return code + [option.split("=", 1)[1]]
+        if family == "php" and option == "-r":
+            return code + [following]
+        if option in valued:
+            index += 2
+            continue
+        if option.startswith("-") and len(option) > 1 and not option.startswith("--"):
+            letters = option[1:]
+            # python3 -c CODE, -Ic CODE, -cCODE; perl -e/-E (also -ne, -lpe); ruby -e; osascript -e
+            code_letter = {"python": "c", "perl": "eE", "ruby": "e", "osascript": "e"}.get(family, "")
+            if code_letter and letters[-1] in code_letter:
+                code.append(following)
+                index += 2
+                if family == "python":
+                    return code
+                continue
+            if family == "python" and "c" in letters:
+                return code + [letters[letters.index("c") + 1:]]
+            index += 1
+            continue
+        if option.startswith("-"):
+            index += 1
+            continue
+        break
+    if code:
+        return code
+    rest = args[index:]
+    if family == "awk":
+        return rest[:1]  # the program
+    if rest:
+        return [scripts.get(_script_key(rest[0]), "")]  # a script file: only one this call wrote
+    return stdin_scripts
+
+
+def _script_key(path: str) -> str:
+    path = path.strip().strip("'\"")
+    while path.startswith("./"):
+        path = path[2:]
+    return path
 
 
 class Line:
@@ -675,6 +944,10 @@ class Line:
         self.tool = tool
 
 
+VARIABLE_REFERENCE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+DECLARE_COMMANDS = {"export", "local", "declare", "typeset", "readonly"}
+
+
 class CommandView:
     """The simple commands of a shell command that could touch a device, one per line."""
 
@@ -682,34 +955,96 @@ class CommandView:
         self.lines: list[Line] = []
         self.uses_lease = False  # some part runs through `simlease exec`
         self.raw = False  # unreadable: the whole command is one line
+        self.scripts: dict[str, str] = {}  # file -> what this call writes to it (a heredoc, echo)
+        self.variables: dict[str, str] = {}  # NAME -> the value this call gives it
+        self.flutter_devices: list[tuple[str, bool]] = []  # flutter's -d values, and whether leased
+        self.lease_wrappers: dict[str, str] = {}  # functions that run their arguments in a lease
+
+    def expand(self, word: str) -> str:
+        """The word with variables this call set filled in; others stay `$NAME`."""
+        if "$" not in word or not self.variables:
+            return word
+        return VARIABLE_REFERENCE.sub(
+            lambda match: self.variables.get(match.group(1) or match.group(2), match.group(0)), word
+        )
+
+    def assign(self, word: str) -> None:
+        match = ASSIGNMENT.match(word)
+        if match:
+            name = re.match(r"[A-Za-z_][A-Za-z0-9_]*", word).group(0)
+            self.variables[name] = self.expand(word[match.end():])
 
     def add(self, argv: list[str], leased: bool) -> None:
+        argv = _without_xcrun_options([self.expand(word) for word in argv])
         self.lines.append(Line(_line(argv), leased, _tool(argv)))
+
+    def add_code(self, family: str, code: str, leased: bool) -> None:
+        if family == "python":
+            # Code that edits a file holds the old and new text in triple-quoted strings.
+            code = re.sub(r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'', " ", code)
+        if code and CODE_RUNS_A_PROGRAM[family].search(code):
+            # ["xcrun", "simctl", "boot", u] reads as `xcrun simctl boot u`.
+            self.lines.append(Line(re.sub(r"[\"'`,\[\](){};+]", " ", self.expand(code)), leased, "code"))
 
     def text(self, leased: bool | None = None) -> str:
         return "\n".join(line.text for line in self.lines if leased is None or line.leased == leased)
 
 
-def _reads_script_from_stdin(argv: list[str]) -> bool:
+def _stdin_reader(argv: list[str], scripts: dict[str, str]) -> str | None:
+    """What reads a script from stdin in this command: "shell", an interpreter family, or None."""
     argv = _unwrap(argv)
     if len(argv) > 1 and _name(argv[0]) == "simlease" and argv[1] == "exec" and "--" in argv:
         argv = _unwrap(argv[argv.index("--") + 1:])
-    return bool(argv) and _name(argv[0]) in SHELLS and _shell_script(argv[1:])[0] == "stdin"
+    if not argv:
+        return None
+    name = _name(argv[0])
+    if name in SHELLS:
+        return "shell" if _shell_script(argv[1:])[0] == "stdin" else None
+    family = _family(name)
+    if family and _inline_code(family, argv[1:], ["\0stdin"], scripts) == ["\0stdin"]:
+        return family
+    return None
 
+
+# `X() { simlease exec --token-file t -- "$@"; }` and `function X { ...; }`:
+# X runs its arguments (or, with `sh -c "$1"`, its first argument) inside the lease.
+FUNCTION_DEFINITION = re.compile(
+    r"(?:^|[\s;&|(])(?:function\s+([A-Za-z_][\w-]*)\s*(?:\(\s*\))?|([A-Za-z_][\w-]*)\s*\(\s*\))\s*\{"
+    r"(.*?)(?:;\s*\}|\n\s*\})",
+    re.DOTALL,
+)
+RUNS_ITS_ARGUMENTS = re.compile(r"\$(?:@|\*|\{@\}|\{\*\})")
+RUNS_ITS_FIRST_ARGUMENT = re.compile(r"-c\s+[\"']?\$(?:1|\{1\}|\*)")
+LEASE_IN_BODY = re.compile(r"(?:^|[\s/'\"(])simlease\s+exec\b")
+
+
+def _lease_wrappers(source: str, view: "CommandView") -> None:
+    for match in FUNCTION_DEFINITION.finditer(source):
+        name, body = match.group(1) or match.group(2), match.group(3)
+        if not LEASE_IN_BODY.search(view.expand(body)):
+            continue
+        if RUNS_ITS_FIRST_ARGUMENT.search(body):
+            view.lease_wrappers[name.lower()] = "script"
+        elif RUNS_ITS_ARGUMENTS.search(body):
+            view.lease_wrappers[name.lower()] = "argv"
 
 
 def _read(source: str, view: CommandView, leased: bool, depth: int) -> None:
     if depth > MAX_DEPTH:
         raise Unreadable
+    if "{" in source:
+        _lease_wrappers(source, view)
     commands = _simple_commands(source)
     argvs = [[word.text for word in command.words] for command in commands]
-    # Text piped into a shell (`cat <<EOF | bash`, `echo "..." | sh`) is a script.
-    feeds_a_shell: set[int] = set()
+    # Text piped into a shell (`cat <<EOF | bash`, `echo "..." | sh`) is a script;
+    # piped into python3 or node, it is code.
+    feeds: dict[int, str] = {}
     for position, command in enumerate(commands):
-        if _reads_script_from_stdin(argvs[position]):
-            feeds_a_shell.update(
-                earlier for earlier in range(position) if commands[earlier].pipeline == command.pipeline
-            )
+        reader = _stdin_reader(argvs[position], view.scripts)
+        if reader:
+            for earlier in range(position):
+                if commands[earlier].pipeline == command.pipeline:
+                    feeds[earlier] = reader
     for position, command in enumerate(commands):
         for word in (*command.words, *command.targets, *command.herestrings):
             for inner in word.subs:
@@ -720,20 +1055,101 @@ def _read(source: str, view: CommandView, leased: bool, depth: int) -> None:
                     _read(inner, view, leased, depth + 1)
         stdin_scripts = [heredoc["body"] for heredoc in command.heredocs]
         stdin_scripts += [word.text for word in command.herestrings]
-        if position in feeds_a_shell:
-            for script in stdin_scripts:
-                _read(script, view, leased, depth + 1)
-            argv = _unwrap(argvs[position])
-            if argv and _name(argv[0]) in ("echo", "printf"):
-                _read(" ".join(argv[1:]), view, leased, depth + 1)
+        argv = _unwrap(argvs[position])
+        printed = " ".join(argv[1:]).replace("\\n", "\n") if argv and _name(argv[0]) in ("echo", "printf") else None
+        reader = feeds.get(position)
+        if reader:
+            texts = stdin_scripts + ([printed] if printed is not None else [])
+            for text in texts:
+                if reader == "shell":
+                    _read(text, view, leased, depth + 1)
+                else:
+                    view.add_code(reader, text, leased)
+        _remember_written_script(command, argv, stdin_scripts, printed, view)
         _read_argv(argvs[position], view, leased, depth, stdin_scripts)
+        _kill_by_pgrep(commands, argvs, position, view, leased)
+        for word in argvs[position]:
+            if not ASSIGNMENT.match(word):
+                break
+            view.assign(word)
+        if argv and _name(argv[0]) in DECLARE_COMMANDS:
+            for word in argv[1:]:
+                view.assign(word)
+
+
+def _remember_written_script(command: _Simple, argv: list[str], stdin_scripts: list[str], printed: str | None,
+                             view: CommandView) -> None:
+    """`cat > run.sh <<'EOF'`, `tee run.sh <<EOF`, `echo '...' > run.sh`: the file may run later in this call."""
+    if not argv:
+        return
+    name = _name(argv[0])
+    if name == "cat" and stdin_scripts:
+        text, files = "\n".join(stdin_scripts), [word.text for word in command.targets]
+    elif name == "tee" and stdin_scripts:
+        text = "\n".join(stdin_scripts)
+        files = [word.text for word in command.targets] + [word for word in argv[1:] if not word.startswith("-")]
+    elif printed is not None:
+        text, files = printed, [word.text for word in command.targets]
+    else:
+        return
+    for file in files:
+        for key in {_script_key(file), _script_key(view.expand(file))}:
+            view.scripts[key] = view.scripts.get(key, "") + "\n" + text
+
+
+def _kill_by_pgrep(commands: list[_Simple], argvs: list[list[str]], position: int, view: CommandView,
+                   leased: bool) -> None:
+    """`pgrep -f qemu | xargs kill` kills what pgrep finds: judge it like `kill $(pgrep -f qemu)`."""
+    argv = _unwrap(argvs[position])
+    if not argv or _name(argv[0]) != "pgrep":
+        return
+    for later in range(position + 1, len(commands)):
+        if commands[later].pipeline != commands[position].pipeline:
+            break
+        killer = _unwrap(argvs[later])
+        if killer and _name(killer[0]) in ("kill", "pkill"):
+            options = " ".join(word for word in killer[1:] if word.startswith("-"))
+            view.lines.append(Line(f"kill {options} $(" + _line([view.expand(word) for word in argv]) + ")",
+                                   leased, "kill"))
+            return
+
+
+FLUTTER_DEVICE_COMMANDS = {"run", "drive", "test", "install", "attach", "logs", "screenshot"}
+
+
+def _flutter_devices(args: list[str]) -> list[str]:
+    """The -d / --device-id values of `flutter run|drive|test|... ARGS`."""
+    while args and args[0].startswith("-"):
+        args = args[1:]
+    if not args or args[0] not in FLUTTER_DEVICE_COMMANDS:
+        return []
+    found = []
+    for index, word in enumerate(args):
+        if word in ("-d", "--device-id") and index + 1 < len(args):
+            found.append(args[index + 1])
+        elif word.startswith(("--device-id=", "-d=")):
+            found.append(word.split("=", 1)[1])
+    return found
 
 
 def _read_argv(argv: list[str], view: CommandView, leased: bool, depth: int, stdin_scripts: list[str]) -> None:
     argv = _unwrap(argv)
     if not argv:
         return
-    name, args = _name(argv[0]), argv[1:]
+    # `E="simlease exec --token-file t --"; $E adb ...`: the shell splits the
+    # variable into words. `T=~/dev/simlease/bin/simlease; $T exec ...` runs simlease too.
+    if argv[0].startswith("$") and re.search(r"\s", view.expand(argv[0])):
+        argv = _unwrap(view.expand(argv[0]).split() + argv[1:])
+        if not argv:
+            return
+    name, args = _name(view.expand(argv[0])), argv[1:]
+    if name in view.lease_wrappers:
+        # A function of this command line that runs its arguments through `simlease exec`.
+        if view.lease_wrappers[name] == "script":
+            _read(args[0] if args else "", view, True, depth + 1)
+        else:
+            _read_argv(args, view, True, depth + 1, stdin_scripts)
+        return
     if name == "simlease":
         if args[:1] == ["exec"]:
             view.uses_lease = True
@@ -745,6 +1161,10 @@ def _read_argv(argv: list[str], view: CommandView, leased: bool, depth: int, std
                     rest = rest[2:] if rest[0] in ("--token", "--token-file") else rest[1:]
             _read_argv(rest, view, True, depth + 1, stdin_scripts)
         return
+    # A script this call wrote and now runs (`bash run.sh`, `./run.sh`, `. run.sh`): read it as commands.
+    written = view.scripts.get(_script_key(argv[0])) or view.scripts.get(_script_key(view.expand(argv[0])))
+    if written is not None:
+        _read(written, view, leased, depth + 1)
     if name in SHELLS:
         kind, script, rest = _shell_script(args)
         if kind == "c":
@@ -752,9 +1172,22 @@ def _read_argv(argv: list[str], view: CommandView, leased: bool, depth: int, std
         elif kind == "file":
             # `zsh run.sh ARGS` passes ARGS on just like `./run.sh ARGS`.
             view.add(rest, leased)
+            written = view.scripts.get(_script_key(rest[0])) or view.scripts.get(_script_key(view.expand(rest[0])))
+            if written is not None:
+                _read(written, view, leased, depth + 1)
         else:
             for text in stdin_scripts:
                 _read(text, view, leased, depth + 1)
+        return
+    if name in ("source", ".") and args:
+        written = view.scripts.get(_script_key(args[0])) or view.scripts.get(_script_key(view.expand(args[0])))
+        if written is not None:
+            _read(written, view, leased, depth + 1)
+        return
+    family = _family(name)
+    if family:
+        for code in _inline_code(family, args, stdin_scripts, view.scripts):
+            view.add_code(family, code, leased)
         return
     if name == "eval":
         _read(" ".join(args), view, leased, depth + 1)
@@ -782,8 +1215,11 @@ def _read_argv(argv: list[str], view: CommandView, leased: bool, depth: int, std
     if name == "git" and _git_runs_a_program(args):
         view.add(argv, leased)
         return
-    if name in TEXT_COMMANDS or name.startswith("python"):
+    if name in TEXT_COMMANDS:
         return
+    if name == "flutter" or (name == "fvm" and args[:1] == ["flutter"]):
+        flutter_args = args[1:] if name == "fvm" else args
+        view.flutter_devices.extend((view.expand(device), leased) for device in _flutter_devices(flutter_args))
     view.add(argv, leased)
 
 
@@ -794,8 +1230,8 @@ def read_command(command: str) -> CommandView:
     except (Unreadable, RecursionError, IndexError):
         view = CommandView()
         view.raw = True
-        view.lines = [Line(LINE_CONTINUATION.sub(r"\1", command), False, "")]
         view.uses_lease = bool(SIMLEASE_EXEC_PATTERN.search(command))
+        view.lines = [Line(LINE_CONTINUATION.sub(r"\1", command), view.uses_lease, "")]
     return view
 
 
@@ -927,6 +1363,41 @@ class GuardTimeout(Exception):
     pass
 
 
+SIMULATOR_UDID_ONLY = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+PHYSICAL_DEVICE_ID = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40}")
+LEASE_DEVICE_VARIABLE = re.compile(r"\$(?:\{(?:SIMULATOR_UDID|ANDROID_SERIAL)\}|(?:SIMULATOR_UDID|ANDROID_SERIAL)\b)")
+NOT_A_MOBILE_DEVICE = {"macos", "chrome", "edge", "web-server", "linux", "windows", "fuchsia", "flutter-tester"}
+DEVICE_NAME = re.compile(r"\s|^(?:iphone|ipad|ipod|apple|simulator|emulator|sdk|pixel|android|nexus|galaxy|watch|vision)",
+                         re.IGNORECASE)
+
+
+def flutter_device_is_unsafe(device: str, leased: bool) -> bool:
+    """Whether `flutter ... -d DEVICE` may reach a device another agent holds.
+
+    `all` and device names (several agents' Simulators share names) never pass.
+    Inside `simlease exec` the lease's variables and ids pass; outside it only a
+    physical device or a desktop or web target does.
+    """
+    device = device.strip()
+    if device.lower() == "all" or (device and DEVICE_NAME.search(device) and not device.startswith("emulator-")):
+        return True
+    if leased:
+        return False
+    if device.lower() in NOT_A_MOBILE_DEVICE or PHYSICAL_DEVICE_ID.fullmatch(device):
+        return False
+    if LEASE_DEVICE_VARIABLE.search(device) or "$" in device or "`" in device:
+        return True
+    return bool(SIMULATOR_UDID_ONLY.fullmatch(device) or device.startswith("emulator-"))
+
+
+FLUTTER_DEVICE_REASON = (
+    "SimLease blocked a flutter command aimed at a device it can't tell is yours (`-d all`, a device name, "
+    "or a Simulator, emulator or variable outside `simlease exec`). Run it inside your lease, aimed at the "
+    "leased device: `simlease exec --token-file <file> -- sh -c 'flutter run -d \"$SIMULATOR_UDID\"'` "
+    "(or `\"$ANDROID_SERIAL\"`), or use `simlease run`. A physical device: pass its id."
+)
+
+
 def bash_reason(command: str) -> str | None:
     """Why this shell command is blocked, or None when it may run."""
     view = read_command(command)
@@ -935,12 +1406,14 @@ def bash_reason(command: str) -> str | None:
         match = pattern.search(text)
         if match:
             return reason(match) if callable(reason) else reason
-    if view.uses_lease:
-        return None
-    if any(needs_a_simulator(line) for line in view.lines):
+    # Each command needs its own lease: `simlease exec ... -- true; xcrun simctl boot X` is blocked.
+    unleased = [line for line in view.lines if not line.leased]
+    if any(needs_a_simulator(line) for line in unleased):
         return SIMULATOR_REASON
-    if any(needs_an_emulator(line) for line in view.lines):
+    if any(needs_an_emulator(line) for line in unleased):
         return ANDROID_REASON
+    if any(flutter_device_is_unsafe(device, leased) for device, leased in view.flutter_devices):
+        return FLUTTER_DEVICE_REASON
     return None
 
 

@@ -110,8 +110,10 @@ def bash_reason(command: str, event: dict) -> str | None:
     if hasattr(upstream, "read_command"):
         view = upstream.read_command(command)
         # A kill pattern (`pkill -f "flutter run -d <UDID>"`) names a command, it doesn't run one.
-        runs = "\n".join(line.text for line in view.lines if line.tool not in ("pkill", "killall", "kill"))
-        if not view.uses_lease and FLUTTER_ON_SIMULATOR.search(runs):
+        # Each command needs its own lease: one `simlease exec` in the call doesn't cover the rest.
+        runs = "\n".join(line.text for line in view.lines
+                         if line.tool not in ("pkill", "killall", "kill") and not getattr(line, "leased", False))
+        if not (view.raw and view.uses_lease) and FLUTTER_ON_SIMULATOR.search(runs):
             return FLUTTER_REASON
         return upstream.bash_reason(command)
     # An older guard reads the raw text.
