@@ -22,6 +22,8 @@ jobs:
           ./tests/plugin-tests.py
           ./tests/hook-tests.py
           ./tests/claude-hook-tests.py
+          ./tests/guard-reading-tests.py
+          ./tests/guard-failure-tests.py
           ./tests/simlease-tests.sh
           RELEASE_VERSION="${GITHUB_REF_NAME#v}"
           MANIFEST_VERSION="$(jq -r '.version' plugins/simlease/.codex-plugin/plugin.json)"

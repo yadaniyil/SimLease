@@ -2,24 +2,28 @@
 """Claude Code PreToolUse guard: Simulator and emulator work must hold a SimLease lease.
 
 Installed by `scripts/install.sh --with-claude-hook` to
-~/.claude/hooks/simlease_guard_claude.py. It wraps the SimLease Codex guard (same
-hook JSON format), which decides for Bash commands and Simulator tools, and adds:
+~/.claude/hooks/simlease_guard_claude.py. It loads the SimLease guard
+(simlease_guard.py, the Codex hook, same hook JSON format) in this process and
+lets it decide Bash commands and Simulator tools. It adds:
 - `flutter run|drive|test|install|attach|logs|screenshot` aimed at an iOS
-  Simulator UDID (8-4-4-4-12 hex) must run through `simlease exec --token ...`.
+  Simulator UDID (8-4-4-4-12 hex) must run through `simlease exec`.
   Physical iPhone UDIDs pass.
 - Tools other than Bash and Simulator tools (TaskStop reaches this hook) pass.
-The upstream guard allows read-only `xcrun simctl list|help` itself. This
-wrapper hides those calls too, for an older upstream guard (SimLease 0.3.0).
+- A guard that fails, or runs out of time, blocks a command that could touch a
+  device instead of letting it through. Every other command passes.
 """
 
 from __future__ import annotations
 
 import glob
+import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+from typing import Any
 
 UPSTREAM_CANDIDATES = [
     *([os.environ["SIMLEASE_GUARD_PATH"]] if os.environ.get("SIMLEASE_GUARD_PATH") else []),
@@ -39,13 +43,16 @@ SIMLEASE_EXEC = re.compile(r"(?:^|[\s/'\"(])(?:simlease|scripts/simlease)\s+exec
 READ_ONLY_SIMCTL = re.compile(r"\bxcrun\s+simctl\s+(?:list|help)\b")
 # A backslash at the end of a line continues the command on the next line.
 LINE_CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
-# Cheap prefilter: only commands that could touch a device go to the upstream guard.
+# Cheap first look: only commands that could touch a device go to the guard.
 LOOKS_LIKE_DEVICE = re.compile(
     r"simctl|xcodebuild|serve-sim|Simulator|flutter|simslim|\badb\b|emulator|qemu|killall|pkill",
     re.IGNORECASE,
 )
 # The MCP half of the settings.json matcher. Only these tools need a lease.
 SIMULATOR_TOOL = re.compile(r"[Xx]code|[Ss]imulator|serve[_-]sim")
+# Claude Code gives the hook 5 s by default and lets the command through when
+# the hook runs out, so the guard answers (or blocks) well before that.
+DEADLINE_SECONDS = float(os.environ.get("SIMLEASE_GUARD_DEADLINE", "3"))
 
 FLUTTER_REASON = (
     "SimLease blocked a flutter command aimed at an iOS Simulator. Lease one first: "
@@ -53,6 +60,14 @@ FLUTTER_REASON = (
     "`simlease exec --token-file <file> -- sh -c 'flutter ... -d \"$SIMULATOR_UDID\"'`, and "
     "`simlease release --token-file <file>` when done."
 )
+NOT_FOUND_REASON = (
+    "SimLease guard not found (simlease_guard.py), so it blocked this device command. "
+    "Install it: `~/dev/pet/simlease/scripts/install.sh --with-claude-hook`."
+)
+
+
+class GuardTimeout(Exception):
+    pass
 
 
 def emit(decision: str, reason: str) -> None:
@@ -63,45 +78,119 @@ def emit(decision: str, reason: str) -> None:
     print(json.dumps(out))
 
 
-def main() -> int:
-    raw = sys.stdin.read()
-    try:
-        event = json.loads(raw)
-    except json.JSONDecodeError:
-        return 0
+def load_upstream() -> Any:
+    path = next((p for p in UPSTREAM_CANDIDATES if os.path.isfile(p)), None)
+    if path is None:
+        return None
+    spec = importlib.util.spec_from_file_location("simlease_guard_upstream", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.guard_path = path
+    return module
 
-    tool_name = str(event.get("tool_name", ""))
+
+def upstream_by_process(path: str, event: dict) -> str | None:
+    """An older guard (SimLease 0.3.1 and before) runs as its own process."""
+    result = subprocess.run([sys.executable, path], input=json.dumps(event), text=True,
+                            capture_output=True, timeout=max(DEADLINE_SECONDS - 0.5, 1))
+    if not result.stdout.strip():
+        return None
+    decision = json.loads(result.stdout).get("hookSpecificOutput", {})
+    if decision.get("permissionDecision") == "deny":
+        return str(decision.get("permissionDecisionReason") or "SimLease blocked this command.")
+    return None
+
+
+def bash_reason(command: str, event: dict) -> str | None:
+    upstream = load_upstream()
+    if upstream is None:
+        return NOT_FOUND_REASON
+    if hasattr(upstream, "read_command"):
+        view = upstream.read_command(command)
+        # A kill pattern (`pkill -f "flutter run -d <UDID>"`) names a command, it doesn't run one.
+        runs = "\n".join(line.text for line in view.lines if line.tool not in ("pkill", "killall", "kill"))
+        if not view.uses_lease and FLUTTER_ON_SIMULATOR.search(runs):
+            return FLUTTER_REASON
+        return upstream.bash_reason(command)
+    # An older guard reads the raw text.
+    joined = LINE_CONTINUATION.sub(r"\1", command)
+    if not SIMLEASE_EXEC.search(joined) and FLUTTER_ON_SIMULATOR.search(joined):
+        return FLUTTER_REASON
+    stripped = READ_ONLY_SIMCTL.sub("simctl-read-only", joined)
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+    return upstream_by_process(upstream.guard_path, {**event, "tool_input": {**tool_input, "command": stripped}})
+
+
+def tool_reason(event: dict) -> str | None:
     tool_input = event.get("tool_input")
-
-    if tool_name == "Bash" and isinstance(tool_input, dict):
-        command = LINE_CONTINUATION.sub(r"\1", str(tool_input.get("command", "")))
-        if not LOOKS_LIKE_DEVICE.search(command):
-            return 0
-        if not SIMLEASE_EXEC.search(command) and FLUTTER_ON_SIMULATOR.search(command):
-            emit("deny", FLUTTER_REASON)
-            return 0
-        # The upstream guard allows read-only simctl calls since 0.3.1; older ones block every simctl.
-        stripped = READ_ONLY_SIMCTL.sub("simctl-read-only", command)
-        event = {**event, "tool_input": {**tool_input, "command": stripped}}
-    elif not SIMULATOR_TOOL.search(tool_name):
-        # Anything else that reaches this hook (TaskStop does) names no
-        # simulator, and the upstream guard would deny it for that.
-        return 0
-    elif isinstance(tool_input, dict):
+    if isinstance(tool_input, dict):
         # Claude's own iOS Simulator tool names the device as `device`/`udid`;
-        # the upstream guard looks for `udid`-style keys.
+        # the guard looks for `udid`-style keys.
         device = tool_input.get("device")
         if isinstance(device, str) and re.fullmatch(SIM_UDID, device) and "udid" not in tool_input:
             event = {**event, "tool_input": {**tool_input, "udid": device}}
-
-    upstream = next((p for p in UPSTREAM_CANDIDATES if os.path.isfile(p)), None)
+    upstream = load_upstream()
     if upstream is None:
-        print(json.dumps({"systemMessage": "SimLease guard not found; Simulator lease NOT enforced."}))
+        return NOT_FOUND_REASON
+    if hasattr(upstream, "evaluate"):
+        return upstream.evaluate(event)
+    return upstream_by_process(upstream.guard_path, event)
+
+
+def command_of(event: dict) -> str:
+    tool_input = event.get("tool_input")
+    if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
+        return tool_input["command"]
+    return ""
+
+
+def needs_a_look(event: dict) -> bool:
+    """Whether the guard must judge this call; everything else passes untouched."""
+    tool_name = str(event.get("tool_name", ""))
+    if tool_name == "Bash":
+        return bool(LOOKS_LIKE_DEVICE.search(command_of(event)))
+    # Anything else that reaches this hook (TaskStop does) names no simulator.
+    return bool(SIMULATOR_TOOL.search(tool_name))
+
+
+def decide(event: dict) -> str | None:
+    if str(event.get("tool_name", "")) == "Bash":
+        return bash_reason(command_of(event), event)
+    return tool_reason(event)
+
+
+def start_deadline() -> None:
+    if DEADLINE_SECONDS > 0 and hasattr(signal, "SIGALRM"):
+        def on_deadline(_signum: int, _frame: Any) -> None:
+            raise GuardTimeout()
+        signal.signal(signal.SIGALRM, on_deadline)
+        signal.setitimer(signal.ITIMER_REAL, DEADLINE_SECONDS)
+
+
+def main() -> int:
+    try:
+        event = json.loads(sys.stdin.read())
+    except json.JSONDecodeError:
         return 0
-    result = subprocess.run([sys.executable, upstream], input=json.dumps(event), text=True,
-                            capture_output=True, timeout=4)
-    if result.stdout.strip():
-        sys.stdout.write(result.stdout)
+    if not isinstance(event, dict) or not needs_a_look(event):
+        return 0
+    try:
+        start_deadline()
+        reason = decide(event)
+    except BaseException as error:  # noqa: BLE001 - a guard that fails must block, not allow
+        if isinstance(error, KeyboardInterrupt):
+            return 0
+        what = "took too long" if isinstance(error, (GuardTimeout, subprocess.TimeoutExpired)) else (
+            f"failed ({type(error).__name__}: {error})")
+        reason = (f"SimLease guard {what}, so it blocked this device command to be safe. "
+                  "Run it again; if this repeats, report it with the command.")
+    finally:
+        if hasattr(signal, "SIGALRM"):
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    if reason:
+        emit("deny", reason)
     return 0
 
 

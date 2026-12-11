@@ -67,11 +67,12 @@ This also installs the guard as `~/.claude/hooks/simlease_guard_claude.py`. Regi
     "PreToolUse": [
       {
         "matcher": "Bash|mcp__.*([Xx]code|[Ss]imulator|serve[_-]sim).*",
+        "onFailure": "block",
         "hooks": [
           {
             "type": "command",
             "command": "python3 \"$HOME/.claude/hooks/simlease_guard_claude.py\"",
-            "timeout": 5,
+            "timeout": 10,
             "statusMessage": "Checking device lease"
           }
         ]
@@ -80,6 +81,8 @@ This also installs the guard as `~/.claude/hooks/simlease_guard_claude.py`. Regi
   }
 }
 ```
+
+`"onFailure": "block"` (Claude Code 2.1.295 or newer) blocks the call when the hook itself crashes or runs out of time, instead of letting it through. The guard answers in well under a second and gives up after 3 s (`SIMLEASE_GUARD_DEADLINE`), so this only matters on a badly overloaded Mac.
 
 Then add the [agent instructions](#instructions-for-your-agents) to `~/.claude/CLAUDE.md`, so every project knows the flow.
 
@@ -313,11 +316,21 @@ SimLease finds the SDK through `ANDROID_SDK_ROOT`, `ANDROID_HOME` or `~/Library/
 
 ## Guard hooks
 
-The guard is a `PreToolUse` hook shared by Claude Code and Codex. It reads each Bash command and each Simulator MCP tool call. A command split over lines with a trailing `\` is read as one line.
+The guard is a `PreToolUse` hook shared by Claude Code and Codex. It reads each Bash command and each Simulator MCP tool call.
+
+It reads a command the way the shell does, so a device word that only appears in text never blocks it. It splits the command into the simple commands the shell runs and checks only those:
+- comments, heredoc bodies (`cat > run.sh <<'EOF' … EOF`), commit messages, `echo` text and redirect targets are text, not commands;
+- the arguments of commands that only read or write text and files (`echo`, `cat`, `grep`, `rg`, `sed`, `git`, `gh`, `python3`, `ls`, `tail`, `pgrep`, …) are text too;
+- `sh -c '…'`, `eval`, `ssh host '…'`, `xargs`, `find -exec`, `env`, `sudo`, `timeout`, `nohup`, `if`/`while`/`(…)`/`{ …; }`, and `$(…)`, backticks and `<(…)` anywhere (also inside quotes and unquoted heredocs) are looked inside, because the shell runs them;
+- a heredoc, here-string or `echo` piped into a shell (`bash <<EOF`, `cat <<EOF | sh`) is read as commands;
+- a `pkill`/`killall` pattern names a command, it doesn't run one: only the "every device" rules below judge it;
+- a command split over lines with a trailing `\` is one line. A command with an open quote is read as raw text, as before.
+
+If the guard fails or runs out of time (3 s), it blocks a command that could touch a device and lets every other command through.
 
 **Needs a lease.** These are blocked unless they run through `simlease exec`:
 - `xcrun simctl`
-- `xcodebuild` aimed at a Simulator: `iphonesimulator`, `platform=iOS Simulator`, or `-destination id=` with a Simulator UDID or a shell variable. A physical device's UDID passes.
+- `xcodebuild` aimed at a Simulator: `platform=iOS Simulator`, or `-destination id=` with a Simulator UDID or a shell variable, or a test run with `-sdk iphonesimulator`. A physical device's UDID passes, and so do builds that need no Simulator (`generic/platform=iOS Simulator`, `-sdk iphonesimulator build`) and `-showBuildSettings`, `-showsdks`, `-list`, `-version`.
 - `serve-sim`
 - `flutter` aimed at a Simulator UDID
 - emulator boots
@@ -333,12 +346,17 @@ The guard is a `PreToolUse` hook shared by Claude Code and Codex. It reads each 
 - `adb kill-server`
 
 **Always allowed:**
-- read-only calls such as `xcrun simctl list` (also `xcrun simctl --set testing list`), `adb devices` and `emulator -list-avds`
+- read-only calls such as `xcrun simctl list` (also `xcrun simctl --set testing list`), `simctl runtime list`, `simctl help`, `simctl io` with no arguments, `adb devices` and `emulator -list-avds`
+- `simctl listapps`, `appinfo`, `getenv` and `get_app_container` aimed at a named UDID (not `booted`)
+- `--help` of any device tool
 - read-only simslim commands: `list`, `profiles`, `status`, `verify`, `doctor`, `measure`, `size`, `top`, `disk-plan`, `disk-categories`, `version`, `profile`
-- text searches (`grep`, `rg`, `ag`, `git grep`) that mention device commands. A device command elsewhere in the same command line is still checked.
+- device words in text: searches, notes, messages, heredocs that write files, file names. A device command elsewhere in the same command line is still checked.
+- a `pkill -f` that names your own run (`pkill -f "flutter run -d emulator-5560"`)
 - physical devices addressed with `adb -s <serial>`
 
-The guard only sees command text. A script that runs `simctl` inside it passes unchecked, and a commit message that mentions a blocked command gets blocked; use `git commit -F <file>` for those.
+The guard doesn't read scripts: a script file, `python3 -c` code or a Python heredoc that runs `simctl` passes unchecked. A script given device commands as its arguments (`./sim.sh "xcrun simctl io …"`) is still blocked: run it through `simlease exec`.
+
+`scripts/guard-replay.py` replays every command the guard blocked in this Mac's Claude Code chats against the installed guard and this checkout's, and lists what changed. The chats stay on the Mac.
 
 ## Instructions for your agents
 
@@ -447,6 +465,8 @@ shellcheck bin/simlease scripts/install.sh plugins/simlease/skills/simlease/scri
 ./tests/plugin-tests.py
 ./tests/hook-tests.py
 ./tests/claude-hook-tests.py
+./tests/guard-reading-tests.py
+./tests/guard-failure-tests.py
 ./tests/simlease-tests.sh
 ```
 

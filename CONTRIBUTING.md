@@ -13,6 +13,8 @@ shellcheck bin/simlease scripts/install.sh plugins/simlease/skills/simlease/scri
 ./tests/plugin-tests.py
 ./tests/hook-tests.py
 ./tests/claude-hook-tests.py
+./tests/guard-reading-tests.py
+./tests/guard-failure-tests.py
 ./tests/simlease-tests.sh
 ```
 

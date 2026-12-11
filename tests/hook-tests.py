@@ -204,7 +204,7 @@ def main() -> None:
             f"xcodebuild -scheme X -destination id={UDID.lower()} test",
             f'xcodebuild -scheme X -destination "platform=iOS Simulator,id={UDID}" build',
             "xcodebuild -scheme X -destination 'platform=iOS Simulator,name=iPhone 17' build",
-            "xcodebuild -scheme X -sdk iphonesimulator build",
+            "xcodebuild -scheme X -sdk iphonesimulator test",
             'xcodebuild -scheme X -destination "id=$SIMULATOR_UDID" build',
             'xcodebuild -scheme X -destination "id=${UDID}" build',
             "xcodebuild -scheme X -destination id=$(pick-a-device) build",
@@ -226,7 +226,7 @@ def main() -> None:
         for command in (
             f"xcodebuild -scheme X \\\n  -destination 'id={UDID}' build",
             "xcodebuild -scheme X \\\n  -destination 'platform=iOS Simulator,name=iPhone 17' build",
-            "xcodebuild -scheme X \\\n  -sdk \\\n  iphonesimulator build",
+            "xcodebuild -scheme X \\\n  -sdk \\\n  iphonesimulator test",
             f"xcodebuild -scheme X -destination \\\n  'id={PHONE}' -destination \\\n  'id={UDID}' test",
             "adb \\\n  -s emulator-5560 install app.apk",
             f"xcrun simctl \\\n  boot {UDID}",
