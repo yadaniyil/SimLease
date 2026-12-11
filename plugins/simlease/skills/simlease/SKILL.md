@@ -43,6 +43,10 @@ Before the first device operation in a task, run `scripts/preflight`. If it fail
 
    With `--keep-services widgets`, every boot adds 150-600 MB of wallpaper previews that iOS never deletes. SimLease deletes them itself whenever a Simulator is shut down (at release, before a boot, and for idle ones). To clean by hand, shut the leased Simulator down inside the lease, then `scripts/simlease clean-posters --token-file '<scratch>/sim.token'`.
 
+   A Flutter app to drive: `scripts/simlease run --token-file '<scratch>/sim.token' --owner '<task>' --boot-if-needed --wait 900 --project '<app>' -- <flutter run args>` (Android: `--avd '<AVD>'`) leases a device, starts `flutter run` in the background inside the lease, waits until the app is up and prints the `ws://` VM service and DTD addresses. `--reload`, `--hot-restart`, `--restart`, `--status` act on that run; `scripts/simlease stop --token-file '<scratch>/sim.token'` ends it and releases the lease. Never `pkill` a run by name.
+
+   Parallel tests shut the leased Simulator down to clone it; `exec` boots it again afterwards, so a later `simctl` call works.
+
 6. `exec` keeps the lease alive while its command runs. For work outside `exec`, renew by hand: `scripts/simlease renew --token-file '<scratch>/sim.token' --ttl 3600`.
 7. Release in cleanup, including after failures: `scripts/simlease release --token-file '<scratch>/sim.token'`.
 

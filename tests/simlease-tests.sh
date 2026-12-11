@@ -1293,4 +1293,119 @@ SH
     ! compgen -G "${SIMLEASE_DIR}/signals/*.log-offset" >/dev/null || fail 'release left the reboot state behind'
 )
 
+# simlease run / stop with a fake flutter: it prints what flutter run prints
+# (an app log line with "Error" in it too), writes --pid-file, answers SIGUSR1,
+# and checks it runs inside the lease, in the project, aimed at the leased device.
+(
+    RUN_ROOT_DIR="${TEST_ROOT}/run"
+    export SIMLEASE_DIR="${RUN_ROOT_DIR}/leases"
+    export SIMLEASE_FLUTTER="${RUN_ROOT_DIR}/fake-flutter"
+    PROJECT="${RUN_ROOT_DIR}/app"
+    RUN_TOKEN="${RUN_ROOT_DIR}/run.token"
+    mkdir -p "$PROJECT" "${RUN_ROOT_DIR}/other"
+    printf 'name: app\n' > "${PROJECT}/pubspec.yaml"
+    cat > "$SIMLEASE_FLUTTER" <<'FAKE'
+#!/bin/bash
+[[ "$1" == "run" && "$2" == "-d" ]] || { echo "fake flutter: unexpected $*"; exit 2; }
+[[ "$3" == "${SIMULATOR_UDID:-${ANDROID_SERIAL:-}}" ]] && echo "device ok: $3" || echo "device WRONG: $3"
+echo "cwd: $PWD"
+while [[ $# -gt 0 ]]; do
+    case "$1" in --pid-file) echo $$ > "$2"; shift ;; --fail) echo "Error: build failed"; exit 1 ;; esac
+    shift
+done
+trap 'echo "Performing hot reload... reloaded"' USR1
+trap 'echo "fake flutter stopped"; exit 0' TERM
+echo "Launching lib/main.dart on Fake in debug mode..."
+echo "The Dart Tooling Daemon is available at: ws://127.0.0.1:50002/XyZ="
+sleep 1
+echo "flutter: Error: a log line from the app, not a failure"
+echo "A Dart VM Service on Fake is available at: http://127.0.0.1:50001/AbC=/"
+while true; do sleep 0.2; done
+FAKE
+    chmod +x "$SIMLEASE_FLUTTER"
+    trap '"$LEASE_TOOL" stop --token-file "$RUN_TOKEN" >/dev/null 2>&1 || true' EXIT
+    # The newest run's state (each lease token gets its own run folder).
+    newest_run() {
+        local file newest=""
+        for file in "${SIMLEASE_DIR}/runs/"*/run.json; do
+            if [[ -z "$newest" || "$file" -nt "$newest" ]]; then newest="$file"; fi
+        done
+        printf '%s\n' "$newest"
+    }
+    run_state() { jq -r ".$1 // empty" "$(newest_run)"; }
+
+    cd "${RUN_ROOT_DIR}/other"
+    OUTPUT="$("$LEASE_TOOL" run --token-file "$RUN_TOKEN" --owner runner --ttl 60 --session-pid none \
+        --project "$PROJECT" -- --dart-define=A=1)" || fail 'run did not start the app'
+    grep -q '^VM service:  ws://127.0.0.1:50001/AbC=/ws$' <<<"$OUTPUT" || fail "run printed no ws VM service address: $OUTPUT"
+    grep -q '^DTD:         ws://127.0.0.1:50002/XyZ=$' <<<"$OUTPUT" || fail 'run printed no DTD address'
+    LOG="$(run_state log)"
+    grep -q '^device ok: ' "$LOG" || fail 'flutter run was not aimed at the leased device inside the lease'
+    grep -q "^cwd: $(cd "$PROJECT" && pwd -P)$" "$LOG" || fail 'flutter run did not run in the project folder'
+    [[ "$(run_state 'args[0]')" == '--dart-define=A=1' ]] || fail 'run did not keep the flutter run arguments'
+    "$LEASE_TOOL" run --token-file "$RUN_TOKEN" --session-pid none --project "$PROJECT" >/dev/null 2>&1 \
+        && fail 'a second run on the same lease started'
+    "$LEASE_TOOL" run --token-file "$RUN_TOKEN" --reload >/dev/null || fail 'run --reload failed'
+    for _ in $(seq 1 25); do grep -q 'reloaded' "$LOG" && break; sleep 0.2; done
+    grep -q 'reloaded' "$LOG" || fail 'run --reload did not reach flutter'
+    FIRST_SUPERVISOR="$(run_state supervisorPid)"
+    "$LEASE_TOOL" run --token-file "$RUN_TOKEN" --restart >/dev/null || fail 'run --restart failed'
+    ! kill -0 "$FIRST_SUPERVISOR" 2>/dev/null || fail 'run --restart left the old run going'
+    [[ "$(run_state supervisorPid)" != "$FIRST_SUPERVISOR" ]] || fail 'run --restart did not start a new run'
+    FLUTTER_PID="$(cat "$(dirname "$(newest_run)")/flutter.pid")"
+    STOPPED="$("$LEASE_TOOL" stop --token-file "$RUN_TOKEN")"
+    grep -q 'Stopped the run' <<<"$STOPPED" || fail "stop did not stop the run: $STOPPED"
+    ! kill -0 "$FLUTTER_PID" 2>/dev/null || fail 'stop left flutter running'
+    [[ "$(run_state endReason)" == 'stopped' ]] || fail 'the run did not record that it was stopped'
+    [[ "$("$LEASE_TOOL" status --json | jq '[.devices[] | select(.lease != null)] | length')" == '0' ]] \
+        || fail 'stop did not release the lease'
+
+    # flutter failing before the app is up: a clear error with the log's end; the lease stays.
+    rm -f "$RUN_TOKEN"
+    if ERR="$("$LEASE_TOOL" run --token-file "$RUN_TOKEN" --owner runner --ttl 60 --session-pid none \
+        --project "$PROJECT" -- --fail 2>&1)"; then
+        fail 'run reported success when flutter failed'
+    fi
+    grep -q 'ended before the app was up' <<<"$ERR" || fail "run did not say flutter ended: $ERR"
+    grep -q 'Error: build failed' <<<"$ERR" || fail "run did not show why flutter failed: $ERR"
+    STOPPED="$("$LEASE_TOOL" stop --token-file "$RUN_TOKEN")"
+    grep -q 'Released' <<<"$STOPPED" || fail 'stop did not release a failed run'"'"'s lease'
+
+    # The run stops, and releases its lease, when the session that started it ends.
+    sleep 300 &
+    SESSION=$!
+    rm -f "$RUN_TOKEN"
+    "$LEASE_TOOL" run --token-file "$RUN_TOKEN" --owner runner --ttl 60 --session-pid "$SESSION" \
+        --project "$PROJECT" >/dev/null || fail 'run with a session failed'
+    kill "$SESSION"
+    wait "$SESSION" 2>/dev/null || true
+    for _ in $(seq 1 50); do [[ "$(run_state endReason)" == 'session-ended' ]] && break; sleep 0.2; done
+    [[ "$(run_state endReason)" == 'session-ended' ]] || fail 'the run did not stop when its session ended'
+    for _ in $(seq 1 50); do
+        [[ "$("$LEASE_TOOL" status --json | jq '[.devices[] | select(.lease != null)] | length')" == '0' ]] && break
+        sleep 0.2
+    done
+    [[ "$("$LEASE_TOOL" status --json | jq '[.devices[] | select(.lease != null)] | length')" == '0' ]] \
+        || fail 'the run did not release its lease when its session ended'
+
+    # Every device busy: a clear message within --wait, no hang.
+    HOLD_A="$("$LEASE_TOOL" acquire --owner hold --ttl 60 --json | jq -r '.token')"
+    HOLD_B="$("$LEASE_TOOL" acquire --owner hold --ttl 60 --json | jq -r '.token')"
+    rm -f "$RUN_TOKEN"
+    STARTED=$(date +%s)
+    if ERR="$("$LEASE_TOOL" run --token-file "$RUN_TOKEN" --owner runner --wait 2 --session-pid none \
+        --project "$PROJECT" 2>&1)"; then
+        fail 'run started with every device leased'
+    fi
+    [[ $(( $(date +%s) - STARTED )) -le 10 ]] || fail 'run took too long to give up on busy devices'
+    grep -q 'all matching simulators are currently leased' <<<"$ERR" || fail "busy run gave no clear message: $ERR"
+    "$LEASE_TOOL" release --token "$HOLD_A" >/dev/null
+    "$LEASE_TOOL" release --token "$HOLD_B" >/dev/null
+
+    # Not a Flutter project.
+    ERR="$("$LEASE_TOOL" run --token-file "$RUN_TOKEN" --owner runner --project "${RUN_ROOT_DIR}/other" 2>&1)" \
+        && fail 'run started outside a Flutter project'
+    grep -q 'has no pubspec.yaml' <<<"$ERR" || fail 'run outside a Flutter project gave no clear message'
+)
+
 printf 'simulator lease tests passed\n'

@@ -73,6 +73,8 @@ POSTER_LOG_PATH="${LEASE_ROOT}/poster-cache.log"
 CORESIMULATOR_LOG="${SIMLEASE_CORESIMULATOR_LOG:-${HOME}/Library/Logs/CoreSimulator/CoreSimulator.log}"
 REBOOT_LOG_PATH="${LEASE_ROOT}/reboot-after-clones.log"
 REBOOT_WAIT_SECONDS="${SIMLEASE_REBOOT_WAIT_SECONDS:-180}"
+# simlease run keeps each run's state, log and supervisor here, by token hash.
+RUN_ROOT="${LEASE_ROOT}/runs"
 RUNTIME_ROOT="${SIMLEASE_RUNTIME_DIR:-${TMPDIR:-/tmp}/simlease-runtime}"
 POOL_LOCK_PATH="${LOCK_DIR}/pool.lock"
 PRUNE_LOCK_PATH="${LOCK_DIR}/derived-data-prune.lock"
@@ -94,7 +96,7 @@ ANDROID_SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-${HOME}/Library/Android/sdk}}"
 ANDROID_FIRST_PORT="${SIMLEASE_ANDROID_FIRST_PORT:-5560}"
 ANDROID_LAST_PORT="${SIMLEASE_ANDROID_LAST_PORT:-5680}"
 ANDROID_BOOT_TIMEOUT_SECONDS="${SIMLEASE_ANDROID_BOOT_TIMEOUT_SECONDS:-420}"
-SIMLEASE_VERSION="0.3.1"
+SIMLEASE_VERSION="0.4.0"
 # simslim 0.6.0 added `verify` (older versions re-slim on every lease), and
 # 0.6.1 keeps StoreKit working with `--except store`. 0.11 re-slims a booted
 # Simulator in about 17 s.
@@ -110,12 +112,18 @@ Usage:
   simlease renew --token TOKEN [--ttl SECONDS] [--json]
   simlease release --token TOKEN [--json]
   simlease exec --token TOKEN -- COMMAND [ARG ...]
+  simlease run --token-file PATH [--owner NAME acquire options] [--project DIR] [-- FLUTTER RUN ARGS]
+  simlease run --token-file PATH --restart | --reload | --hot-restart | --status
+  simlease stop --token-file PATH [--keep-lease]
   simlease prune [--older-than DURATION] [--max-total SIZE] [--dry-run] [--dir FOLDER]
   simlease sweep-clones [--older-than DURATION] [--dry-run]
   simlease clean-posters [--token TOKEN | --token-file PATH] [--min-size SIZE] [--dry-run]
 
 renew, release and exec also take --token-file PATH in place of --token TOKEN.
 exec keeps renewing the lease while COMMAND runs, so a long run outlives the TTL.
+exec boots the Simulator again when parallel tests (xcodebuild) shut it down to clone it.
+run starts a Flutter app on a leased device and prints its VM service and DTD
+addresses; `simlease run --help` has the details. stop ends the run and releases.
 exec exports SIMULATOR_UDID, SIMULATOR_NAME and DERIVED_DATA_PATH for a Simulator,
 or ANDROID_SERIAL, ANDROID_AVD_NAME, ANDROID_EMULATOR_PORT and
 ANDROID_EMULATOR_GRPC_PORT for an emulator.
@@ -3028,6 +3036,452 @@ auto_poster_sweep_locked() {
     log_poster_clean sweep "$output"
 }
 
+# --- simlease run: a Flutter app on a leased device in one command ----------
+#
+# `simlease run --token-file F --owner T [acquire options] [-- flutter run args]`
+# leases a device (or reuses the lease in F), starts `flutter run -d <device>`
+# inside that lease in the background, waits until the app is up and prints the
+# VM service (ws://) and Dart Tooling Daemon addresses. A supervisor owns the
+# run: `simlease stop --token-file F` ends it (only it) and releases the lease,
+# and it stops by itself when the agent session that started it ends, or after
+# --max-time. State lives in SIMLEASE_DIR/runs/<token hash>/.
+
+run_dir_for_hash() {
+    printf '%s/%s\n' "$RUN_ROOT" "$1"
+}
+
+# A JSON array of the arguments, as strings (`jq --args` would read --flags as its own).
+json_array() {
+    if [[ $# -eq 0 ]]; then
+        printf '[]\n'
+        return 0
+    fi
+    printf '%s\0' "$@" | jq -R -s 'split("\u0000") | .[:-1]'
+}
+
+# The supervisor of a run, when it is alive and really that run's (a PID can be reused).
+run_supervisor_pid() {
+    local run_dir="$1"
+    local pid
+    pid="$(jq -r '.supervisorPid // empty' "${run_dir}/run.json" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    [[ "$(ps -o command= -p "$pid" 2>/dev/null || true)" == *"__run-supervise ${run_dir}"* ]] || return 1
+    printf '%s\n' "$pid"
+}
+
+# The Claude Code or Codex process this command runs under, if any: the run stops when it ends.
+agent_session_pid() {
+    local pid="$PPID"
+    local name
+    local command
+    while [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]]; do
+        name="$(ps -o comm= -p "$pid" 2>/dev/null || true)"
+        command="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+        case "${name##*/}" in
+            claude|codex|claude.exe|codex.exe) printf '%s\n' "$pid"; return 0 ;;
+        esac
+        case "$command" in
+            *@anthropic-ai/claude-code/*|*@openai/codex/*) printf '%s\n' "$pid"; return 0 ;;
+        esac
+        pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+    done
+    return 1
+}
+
+# flutter for the project: SIMLEASE_FLUTTER, `fvm flutter` under a .fvmrc, else flutter.
+flutter_command_for() {
+    local dir="$1"
+    if [[ -n "${SIMLEASE_FLUTTER:-}" ]]; then
+        printf '%s\n' "$SIMLEASE_FLUTTER"
+        return 0
+    fi
+    while [[ -n "$dir" && "$dir" != "/" ]]; do
+        if [[ -f "${dir}/.fvmrc" ]] && command -v fvm >/dev/null 2>&1; then
+            printf 'fvm\nflutter\n'
+            return 0
+        fi
+        dir="$(dirname "$dir")"
+    done
+    printf 'flutter\n'
+}
+
+# Ends a run: TERM to its whole process group, then KILL after 15 s.
+stop_run_processes() {
+    local run_dir="$1"
+    local pid
+    local _attempt
+    pid="$(run_supervisor_pid "$run_dir")" || return 0
+    kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    for _attempt in $(seq 1 150); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL -- "-${pid}" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    fi
+    # Anything of the run's that left the group: the flutter process itself.
+    pid="$(cat "${run_dir}/flutter.pid" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+    fi
+    rm -f "${run_dir}/flutter.pid"
+}
+
+run_json_update() {
+    local run_dir="$1"
+    shift
+    local temporary="${run_dir}/run.json.$$"
+    if jq "$@" "${run_dir}/run.json" > "$temporary" 2>/dev/null; then
+        mv "$temporary" "${run_dir}/run.json"
+    else
+        rm -f "$temporary"
+    fi
+}
+
+# The background owner of one run. Starts flutter inside the lease, then waits
+# for it to end, for the agent session to end, or for --max-time.
+run_supervise() {
+    local run_dir="$1"
+    local run_json="${run_dir}/run.json"
+    local log
+    local token_file
+    local project
+    local device
+    local session_pid
+    local deadline
+    local child
+    local status=0
+    local reason='flutter-exited'
+    local release_lease=false
+    local -a command=()
+    local -a extra=()
+    local line
+
+    log="$(jq -r '.log' "$run_json")"
+    token_file="$(jq -r '.tokenFile' "$run_json")"
+    project="$(jq -r '.project' "$run_json")"
+    device="$(jq -r '.device' "$run_json")"
+    session_pid="$(jq -r '.sessionPid // empty' "$run_json")"
+    deadline="$(jq -r '.stopAtEpoch // 0' "$run_json")"
+    while IFS= read -r line; do command+=("$line"); done < <(jq -r '.flutter[]' "$run_json")
+    while IFS= read -r line; do extra+=("$line"); done < <(jq -r '.args[]' "$run_json")
+
+    cd "$project" || exit 1
+    # simlease stop: TERM reaches the whole group; record why the run ended.
+    trap 'trap "" TERM INT HUP; kill -TERM -- "-$$" 2>/dev/null
+          printf "[simlease run] %s: run stopped\n" "$(utc_timestamp "$(date +%s)")" >> "$log"
+          run_json_update "$run_dir" ".ended = true | .endReason = \"stopped\" | .exitStatus = 143"
+          exit 143' TERM INT HUP
+    printf '[simlease run] %s: flutter run -d %s %s (in %s)\n' "$(utc_timestamp "$(date +%s)")" "$device" \
+        "${extra[*]+${extra[*]}}" "$project" >> "$log"
+    "$SCRIPT_PATH" exec --token-file "$token_file" -- \
+        "${command[@]}" run -d "$device" --print-dtd --pid-file "${run_dir}/flutter.pid" \
+        ${extra[@]+"${extra[@]}"} < /dev/null >> "$log" 2>&1 &
+    child=$!
+    while kill -0 "$child" 2>/dev/null; do
+        if [[ -n "$session_pid" ]] && ! kill -0 "$session_pid" 2>/dev/null; then
+            reason='session-ended'; release_lease=true; break
+        fi
+        if [[ "$deadline" -gt 0 && "$(date +%s)" -ge "$deadline" ]]; then
+            reason='max-time'; release_lease=true; break
+        fi
+        sleep 2
+    done
+    if kill -0 "$child" 2>/dev/null; then
+        # Everything in this group but this supervisor: TERM, then KILL.
+        trap '' TERM
+        kill -TERM -- "-$$" 2>/dev/null || true
+        for _ in $(seq 1 75); do kill -0 "$child" 2>/dev/null || break; sleep 0.2; done
+        kill -KILL "$child" 2>/dev/null || true
+        status=143
+    else
+        wait "$child" || status=$?
+    fi
+    printf '[simlease run] %s: run ended (%s, exit %s)\n' "$(utc_timestamp "$(date +%s)")" "$reason" "$status" >> "$log"
+    # shellcheck disable=SC2016 # jq variables
+    run_json_update "$run_dir" --arg reason "$reason" --argjson status "$status" \
+        '.ended = true | .endReason = $reason | .exitStatus = $status'
+    if [[ "$release_lease" == "true" ]]; then
+        "$SCRIPT_PATH" release --token-file "$token_file" >> "$log" 2>&1 || true
+    fi
+}
+
+run_usage() {
+    cat <<'EOF'
+Usage:
+  simlease run --token-file PATH --owner NAME [acquire options] [run options] [-- FLUTTER RUN ARGS]
+  simlease run --token-file PATH --restart | --reload | --hot-restart | --status [--json]
+  simlease stop --token-file PATH [--keep-lease]
+
+run leases a device (or reuses the lease in --token-file), starts `flutter run -d
+<device>` inside it in the background, waits until the app runs and prints the
+VM service (ws://...) and Dart Tooling Daemon addresses, the log and how to stop.
+Acquire options are acquire's: --android --avd NAME, --device UUID,
+--boot-if-needed, --keep-services, --wait SECONDS, --ttl, --purpose, --writable.
+
+Run options:
+  --project DIR        The Flutter project (default: the current folder).
+  --ready-timeout S    Give up when the app is not up after S seconds (default 900).
+  --max-time DURATION  Stop the run and release the lease after this long (default 4h; off).
+  --session-pid PID    Stop when this process ends (default: the Claude Code or
+                       Codex session that runs this command; none to turn off).
+  --json               Machine-readable output.
+  --restart            Stop this lease's run and start it again with the same arguments.
+  --reload, --hot-restart  Hot reload or hot restart the running app.
+  --status             Show the run.
+
+stop ends only this lease's run, then releases the lease (--keep-lease keeps it).
+Flutter comes from SIMLEASE_FLUTTER, or `fvm flutter` under a .fvmrc, else flutter.
+EOF
+}
+
+run_report() {
+    local run_dir="$1"
+    local output_json="$2"
+    local run_json="${run_dir}/run.json"
+    if [[ "$output_json" == "true" ]]; then
+        jq '{platform, device, deviceName, project, vmService, dtd, log, tokenFile, sessionPid, stopAt, readySeconds,
+             running: (.ended != true)}' "$run_json"
+        return 0
+    fi
+    jq -r '
+        "Running on \(.deviceName) (\(.device))\(if .readySeconds then ", up in \(.readySeconds) s" else "" end)",
+        "VM service:  \(.vmService // "-")",
+        "DTD:         \(.dtd // "-")",
+        "Log:         \(.log)",
+        "Token file:  \(.tokenFile)",
+        "Stops when:  \([(if .sessionPid then "session \(.sessionPid) ends" else empty end), (if .stopAt then "at \(.stopAt)" else empty end), "simlease stop --token-file \(.tokenFile)"] | join(", or "))"
+    ' "$run_json"
+}
+
+# Waits until the run's log shows the VM service, the run ends, or the timeout.
+wait_until_run_ready() {
+    local run_dir="$1"
+    local ready_timeout="$2"
+    local run_json="${run_dir}/run.json"
+    local log
+    local started
+    local vm_http
+    local vm_ws
+    local dtd
+    local next_note
+    log="$(jq -r '.log' "$run_json")"
+    started="$(date +%s)"
+    next_note=$(( started + 30 ))
+    while true; do
+        # "A Dart VM Service on iPhone 3 is available at: http://127.0.0.1:61234/AbC=/"
+        vm_http="$(grep -E -o 'Dart VM Service on .* is available at: http://[^ ]+' "$log" 2>/dev/null | tail -n 1 \
+            | sed -E 's/.* is available at: //' || true)"
+        if [[ -n "$vm_http" ]]; then
+            vm_http="${vm_http%/}"
+            vm_ws="ws://${vm_http#http://}/ws"
+            dtd="$(grep -E -o 'Dart Tooling Daemon[^:]* is available at: ws://[^ ]+' "$log" 2>/dev/null | tail -n 1 \
+                | sed -E 's/.* is available at: //' || true)"
+            # shellcheck disable=SC2016 # jq variables
+            run_json_update "$run_dir" --arg vm "$vm_ws" --arg dtd "$dtd" \
+                --argjson seconds "$(( $(date +%s) - started ))" \
+                '.vmService = $vm | .dtd = (if $dtd == "" then null else $dtd end) | .readySeconds = $seconds'
+            return 0
+        fi
+        if ! run_supervisor_pid "$run_dir" >/dev/null; then
+            printf 'simlease: flutter run ended before the app was up. Last lines of %s:\n' "$log" >&2
+            tail -n 30 "$log" >&2 || true
+            return 1
+        fi
+        if [[ $(( $(date +%s) - started )) -ge "$ready_timeout" ]]; then
+            printf 'simlease: the app was not up after %s s; stopping the run. Last lines of %s:\n' "$ready_timeout" "$log" >&2
+            tail -n 30 "$log" >&2 || true
+            stop_run_processes "$run_dir"
+            return 1
+        fi
+        if [[ "$(date +%s)" -ge "$next_note" ]]; then
+            printf 'simlease: still starting (%s s): %s\n' $(( $(date +%s) - started )) \
+                "$(grep -v '^\[simlease run\]' "$log" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c1-120)" >&2
+            next_note=$(( next_note + 30 ))
+        fi
+        sleep 1
+    done
+}
+
+start_run() {
+    local run_dir="$1"
+    local pid
+    : > "$(jq -r '.log' "${run_dir}/run.json")"
+    rm -f "${run_dir}/flutter.pid"
+    run_json_update "$run_dir" 'del(.ended, .endReason, .exitStatus, .vmService, .dtd, .readySeconds)'
+    pid="$( ( set -m 2>/dev/null || true; nohup "$SCRIPT_PATH" __run-supervise "$run_dir" </dev/null >/dev/null 2>&1 & printf '%s\n' "$!" ) )"
+    # shellcheck disable=SC2016 # jq variables
+    run_json_update "$run_dir" --argjson pid "$pid" '.supervisorPid = $pid'
+}
+
+run_command() {
+    local token_file=""
+    local project="$PWD"
+    local ready_timeout=900
+    local max_time='4h'
+    local session_pid='auto'
+    local output_json=false
+    local action='start'
+    local -a acquire_args=()
+    local -a flutter_args=()
+    local token
+    local hashed_token
+    local metadata
+    local run_dir
+    local max_seconds
+    local stop_epoch=0
+    local platform
+    local -a flutter_command=()
+    local line
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --token-file) [[ $# -ge 2 ]] || fail '--token-file requires a path'; token_file="$2"; shift 2 ;;
+            --project) [[ $# -ge 2 ]] || fail '--project requires a folder'; project="$2"; shift 2 ;;
+            --ready-timeout) [[ $# -ge 2 ]] || fail '--ready-timeout requires seconds'; ready_timeout="$2"; shift 2 ;;
+            --max-time) [[ $# -ge 2 ]] || fail '--max-time requires a duration'; max_time="$2"; shift 2 ;;
+            --session-pid) [[ $# -ge 2 ]] || fail '--session-pid requires a PID or none'; session_pid="$2"; shift 2 ;;
+            --json) output_json=true; shift ;;
+            --restart) action='restart'; shift ;;
+            --reload) action='reload'; shift ;;
+            --hot-restart) action='hot-restart'; shift ;;
+            --status) action='status'; shift ;;
+            --owner|--purpose|--device|--ttl|--wait|--avd|--keep-services|--emulator-args)
+                [[ $# -ge 2 ]] || fail "$1 requires a value"; acquire_args+=("$1" "$2"); shift 2 ;;
+            --android|--boot-if-needed|--writable|--window) acquire_args+=("$1"); shift ;;
+            --) shift; flutter_args=("$@"); break ;;
+            -h|--help) run_usage; exit 0 ;;
+            *) fail "unknown run option '$1' (flutter run arguments go after --)" ;;
+        esac
+    done
+    [[ -n "$token_file" ]] || fail 'run requires --token-file PATH (it names the run and its lease)'
+    require_positive_integer '--ready-timeout' "$ready_timeout"
+    max_seconds="$(parse_duration "$max_time")" || fail "--max-time must be a duration such as 90m or 4h, or off"
+    initialize_directories
+    mkdir -p "$RUN_ROOT"
+
+    token=""
+    if [[ -s "$token_file" ]]; then
+        IFS= read -r token < "$token_file" || true
+    fi
+    metadata=""
+    if [[ -n "$token" ]]; then
+        hashed_token="$(token_hash "$token")"
+        metadata="$(find_metadata_by_token_hash "$hashed_token")" && metadata_guard_is_alive "$metadata" || metadata=""
+    fi
+
+    if [[ "$action" != "start" ]]; then
+        [[ -n "$metadata" ]] || fail "no active lease in '$token_file'"
+        run_dir="$(run_dir_for_hash "$hashed_token")"
+        [[ -f "${run_dir}/run.json" ]] || fail "no run for the lease in '$token_file'; start one with simlease run"
+        case "$action" in
+            status)
+                run_report "$run_dir" "$output_json"
+                run_supervisor_pid "$run_dir" >/dev/null || printf 'simlease: the run has ended (%s)\n' \
+                    "$(jq -r '.endReason // "unknown"' "${run_dir}/run.json")" >&2
+                return 0 ;;
+            reload|hot-restart)
+                run_supervisor_pid "$run_dir" >/dev/null || fail 'the run has ended; start it again with --restart'
+                line="$(cat "${run_dir}/flutter.pid" 2>/dev/null || true)"
+                [[ "$line" =~ ^[0-9]+$ ]] || fail 'flutter has not finished starting yet'
+                kill "$([[ "$action" == "reload" ]] && printf -- '-USR1' || printf -- '-USR2')" "$line" \
+                    || fail 'could not signal flutter run'
+                printf 'Sent a %s to the app on %s\n' "${action/-/ }" "$(jq -r '.deviceName' "$metadata")"
+                return 0 ;;
+            restart)
+                stop_run_processes "$run_dir"
+                start_run "$run_dir"
+                wait_until_run_ready "$run_dir" "$ready_timeout" || exit 1
+                run_report "$run_dir" "$output_json"
+                return 0 ;;
+        esac
+    fi
+
+    [[ -f "${project}/pubspec.yaml" ]] || fail "not a Flutter project: ${project} has no pubspec.yaml (pass --project DIR)"
+    project="$(cd "$project" && pwd -P)"
+    if [[ -z "$metadata" ]]; then
+        [[ ${#acquire_args[@]} -gt 0 ]] || fail "no active lease in '$token_file': pass --owner NAME (and acquire options) to lease a device"
+        "$SCRIPT_PATH" acquire ${acquire_args[@]+"${acquire_args[@]}"} --token-file "$token_file" --json >/dev/null || exit $?
+        IFS= read -r token < "$token_file" || true
+        hashed_token="$(token_hash "$token")"
+        metadata="$(find_metadata_by_token_hash "$hashed_token")" || fail 'the new lease vanished'
+    elif [[ ${#acquire_args[@]} -gt 0 ]]; then
+        printf 'simlease: reusing the lease in %s on %s; acquire options ignored\n' "$token_file" "$(jq -r '.deviceName' "$metadata")" >&2
+    fi
+    run_dir="$(run_dir_for_hash "$hashed_token")"
+    mkdir -p "$run_dir"
+    if run_supervisor_pid "$run_dir" >/dev/null; then
+        fail "a run is already going on this lease (log ${run_dir}/flutter.log); use --restart, or simlease stop --token-file ${token_file}"
+    fi
+    if [[ "$session_pid" == "auto" ]]; then
+        session_pid="$(agent_session_pid || true)"
+    elif [[ "$session_pid" == "none" ]]; then
+        session_pid=""
+    else
+        [[ "$session_pid" =~ ^[0-9]+$ ]] || fail '--session-pid must be a PID or none'
+    fi
+    [[ "$max_seconds" == "off" ]] || stop_epoch=$(( $(date +%s) + max_seconds ))
+    platform='ios'
+    ! is_android_id "$(jq -r '.udid' "$metadata")" || platform='android'
+    while IFS= read -r line; do flutter_command+=("$line"); done < <(flutter_command_for "$project")
+
+    jq -n \
+        --arg platform "$platform" \
+        --arg device "$(jq -r '.udid' "$metadata")" \
+        --arg deviceName "$(jq -r '.deviceName' "$metadata")" \
+        --arg project "$project" \
+        --arg tokenFile "$(cd "$(dirname "$token_file")" && pwd -P)/$(basename "$token_file")" \
+        --arg log "${run_dir}/flutter.log" \
+        --arg sessionPid "$session_pid" \
+        --argjson stopAtEpoch "$stop_epoch" \
+        --arg stopAt "$([[ "$stop_epoch" -gt 0 ]] && utc_timestamp "$stop_epoch" || true)" \
+        --arg startedAt "$(utc_timestamp "$(date +%s)")" \
+        --argjson flutter "$(json_array ${flutter_command[@]+"${flutter_command[@]}"})" \
+        --argjson args "$(json_array ${flutter_args[@]+"${flutter_args[@]}"})" \
+        '{platform: $platform, device: $device, deviceName: $deviceName, project: $project, tokenFile: $tokenFile,
+          log: $log, sessionPid: (if $sessionPid == "" then null else ($sessionPid | tonumber) end),
+          stopAtEpoch: $stopAtEpoch, stopAt: (if $stopAt == "" then null else $stopAt end), startedAt: $startedAt,
+          flutter: $flutter, args: $args}' > "${run_dir}/run.json"
+    start_run "$run_dir"
+    wait_until_run_ready "$run_dir" "$ready_timeout" || exit 1
+    run_report "$run_dir" "$output_json"
+}
+
+stop_command() {
+    local token_file=""
+    local keep_lease=false
+    local token=""
+    local hashed_token
+    local run_dir
+    local stopped=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --token-file) [[ $# -ge 2 ]] || fail '--token-file requires a path'; token_file="$2"; shift 2 ;;
+            --keep-lease) keep_lease=true; shift ;;
+            -h|--help) run_usage; exit 0 ;;
+            *) fail "unknown stop option '$1'" ;;
+        esac
+    done
+    [[ -n "$token_file" ]] || fail 'stop requires --token-file PATH'
+    token="$(token_from_file "$token_file")" || exit 1
+    initialize_directories
+    hashed_token="$(token_hash "$token")"
+    run_dir="$(run_dir_for_hash "$hashed_token")"
+    if run_supervisor_pid "$run_dir" >/dev/null; then
+        stop_run_processes "$run_dir"
+        stopped=true
+    fi
+    if [[ "$stopped" == "true" ]]; then
+        printf 'Stopped the run on %s\n' "$(jq -r '.deviceName' "${run_dir}/run.json" 2>/dev/null || printf 'the device')"
+    else
+        printf 'No run was going on this lease\n'
+    fi
+    if [[ "$keep_lease" != "true" ]] && find_metadata_by_token_hash "$hashed_token" >/dev/null; then
+        release_lease --token "$token"
+    fi
+}
+
 main() {
     require_command install
     require_command jq
@@ -3042,6 +3496,9 @@ main() {
         renew) shift; renew_lease "$@" ;;
         release) shift; release_lease "$@"; start_auto_prune; start_clone_sweep; start_poster_sweep ;;
         exec) shift; execute_with_lease "$@" ;;
+        run) shift; run_command "$@" ;;
+        stop) shift; stop_command "$@"; start_auto_prune; start_clone_sweep; start_poster_sweep ;;
+        __run-supervise) shift; initialize_directories; run_supervise "$@" ;;
         prune) shift; prune_derived_data "$@" ;;
         sweep-clones) shift; sweep_test_clones "$@" ;;
         clean-posters) shift; clean_posters_command "$@" ;;

@@ -132,6 +132,21 @@ simlease release --token-file /tmp/agent-two.emu
 
 Put commands that use the lease's variables inside single-quoted `sh -c '…'`. Written straight after `--`, your own shell expands `$SIMULATOR_UDID` to nothing before the lease sets it. `adb` needs no variable: it reads `ANDROID_SERIAL` itself.
 
+A Flutter app, in one command:
+
+```bash
+simlease run --token-file /tmp/agent-one.sim --owner agent-one --boot-if-needed --wait 900 \
+  --project ~/dev/my_app -- --dart-define-from-file=defines.json
+# Running on iPhone 3 (…), up in 51 s
+# VM service:  ws://127.0.0.1:63360/cJDyQh-aY0Y=/ws
+# DTD:         ws://127.0.0.1:63359/BFJWfugL-ZI=
+# Log:         …/simlease/runs/<id>/flutter.log
+simlease run --token-file /tmp/agent-one.sim --reload        # hot reload (--hot-restart, --restart, --status)
+simlease stop --token-file /tmp/agent-one.sim                # ends this run only, releases the lease
+```
+
+See [Run a Flutter app](#run-a-flutter-app).
+
 ## Commands
 
 ```text
@@ -141,6 +156,9 @@ simlease status [--json]
 simlease renew   (--token TOKEN | --token-file PATH) [--ttl SECONDS] [--json]
 simlease release (--token TOKEN | --token-file PATH) [--json]
 simlease exec    (--token TOKEN | --token-file PATH) -- COMMAND [ARG ...]
+simlease run     --token-file PATH [--owner NAME acquire options] [--project DIR] [-- FLUTTER RUN ARGS]
+simlease run     --token-file PATH (--restart | --reload | --hot-restart | --status) [--json]
+simlease stop    --token-file PATH [--keep-lease]
 simlease prune   [--older-than DUR] [--max-total SIZE] [--dry-run] [--dir FOLDER]   old Derived Data
 simlease sweep-clones [--older-than DUR] [--dry-run]                              leftover test clones
 simlease clean-posters [--token TOKEN | --token-file PATH] [--min-size SIZE] [--dry-run]   wallpaper caches
@@ -230,6 +248,17 @@ simlease prune --dir /Volumes/Work/simlease-derived-data
 Change the defaults with `SIMLEASE_DERIVED_DATA_MAX_AGE`, `SIMLEASE_DERIVED_DATA_MAX_TOTAL`, `SIMLEASE_DERIVED_DATA_KEEP_RECENT` and `SIMLEASE_AUTO_PRUNE_INTERVAL` ([Configuration](#configuration)). `SIMLEASE_AUTO_PRUNE=0` turns the background sweep off.
 
 Only builds that are given `DERIVED_DATA_PATH` use it. `flutter run`, Xcode and MCP build tools pick their own build folders unless you pass them the path.
+
+## Run a Flutter app
+
+`simlease run` replaces the hand-written "lease, `flutter run` in the background, wait, find the address" script:
+
+1. It leases a device with the acquire options you give (`--owner`, `--boot-if-needed`, `--avd NAME`, `--device UUID`, `--wait`, …), or reuses the active lease in `--token-file`.
+2. It starts `flutter run -d <leased device> --print-dtd` inside the lease, in `--project DIR` (default: the current folder), with everything after `--` passed on. A `.fvmrc` makes it `fvm flutter`; `SIMLEASE_FLUTTER` picks another one.
+3. It waits until flutter prints the VM service (up to `--ready-timeout`, default 900 s, with a progress line every 30 s) and prints the `ws://…/ws` address tools connect to (Flutter prints `http://…/TOKEN=/`), the Dart Tooling Daemon address for the Dart MCP server, the log and the token file. `--json` gives the same as JSON. App log lines with "Error" in them don't count as a failure; flutter exiting does, and shows the log's last lines.
+4. A supervisor owns the run: `--reload` and `--hot-restart` signal flutter, `--restart` stops and starts only this run, and `simlease stop --token-file …` ends only this run (its whole process group) and releases the lease (`--keep-lease` keeps it). It also ends the run and releases the lease when the Claude Code or Codex session that started it ends (`--session-pid PID|none`), or after `--max-time` (default 4h, or `off`).
+
+A busy pool gives acquire's message ("all matching simulators are currently leased") after `--wait`, not a hang. One run per lease; a second `run` on the same token file refuses.
 
 ## Test clones
 
@@ -383,6 +412,9 @@ Many agents share this Mac's devices. `simlease` leases every Simulator and emul
 - Android: `simlease acquire --avd <AVD> --owner <task> --wait 900 --token-file <scratch>/emu.token --json`
   boots your own read-only instance. Then `simlease exec --token-file … -- adb …` or
   `-- sh -c 'flutter run -d "$ANDROID_SERIAL"'`.
+- A Flutter app to drive: `simlease run --token-file <scratch>/sim.token --owner <task> --boot-if-needed
+  --wait 900 --project <app> [-- flutter run args]` (Android: `--avd <AVD>`) leases, starts it and prints
+  the VM service and DTD addresses. `simlease stop --token-file …` ends it and releases the lease.
 - `simlease release --token-file …` when done. Never pipe `acquire` through `tail` or `head`:
   a lost token blocks a device until the lease expires.
 - Devices keep other agents' apps and data. Install your own build; never wipe data you didn't create.
@@ -472,7 +504,7 @@ shellcheck bin/simlease scripts/install.sh plugins/simlease/skills/simlease/scri
 ./tests/simlease-tests.sh
 ```
 
-The lease tests use fake Simulators, fake emulators and a fake simslim in a temporary lease directory. They never touch real devices. GitHub Actions runs the same checks on macOS. A tag matching the manifest version, such as `v0.3.1`, publishes a GitHub release with the plugin archive, the standalone CLI and SHA-256 checksums.
+The lease tests use fake Simulators, fake emulators and a fake simslim in a temporary lease directory. They never touch real devices. GitHub Actions runs the same checks on macOS. A tag matching the manifest version, such as `v0.4.0`, publishes a GitHub release with the plugin archive, the standalone CLI and SHA-256 checksums.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
