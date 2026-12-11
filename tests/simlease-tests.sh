@@ -1247,8 +1247,27 @@ SH
     mkdir -p "$SIMLEASE_TEST_DEVICE_STATE_DIR"
     printf 'Dec 11 15:00:00 Mac CoreSimulatorService[1] <Debug>: older lines\n' > "$SIMLEASE_CORESIMULATOR_LOG"
     REBOOT_TOKEN=''
-    trap '[[ -z "$REBOOT_TOKEN" ]] || "$LEASE_TOOL" release --token "$REBOOT_TOKEN" >/dev/null 2>&1 || true' EXIT
-    export XCODEBUILD_SHUTDOWN="printf '%s\n' 'Dec 11 15:23:19 Mac com.apple.dt.xcodebuild[89419] <Debug>: Shutdown requested: iPhone Clone Source (${CLONED}, iOS 27.0, Booted)' >> '${SIMLEASE_CORESIMULATOR_LOG}'"
+    OTHER_TOKEN=''
+    trap '[[ -z "$REBOOT_TOKEN" ]] || "$LEASE_TOOL" release --token "$REBOOT_TOKEN" >/dev/null 2>&1 || true
+          [[ -z "$OTHER_TOKEN" ]] || "$LEASE_TOOL" release --token "$OTHER_TOKEN" >/dev/null 2>&1 || true' EXIT
+    # A fake xcodebuild: shuts the Simulator down to clone it, logs that the way
+    # CoreSimulator does (its own PID in brackets), then runs on for $1 seconds.
+    FAKE_XCODEBUILD="${REBOOT_ROOT}/xcodebuild-clones"
+    cat > "$FAKE_XCODEBUILD" <<SH
+#!/bin/sh
+rm -f '${MARKER}'
+printf '%s\n' "Dec 11 15:23:19 Mac CoreSimulatorService[1] <Debug>: Shutdown requested: iPhone Clone Source (${CLONED}, iOS 27.0, Booted)" >> '${SIMLEASE_CORESIMULATOR_LOG}'
+printf '%s\n' "Dec 11 15:23:19 Mac com.apple.dt.xcodebuild[\$\$] <Debug>: Shutdown requested: iPhone Clone Source (${CLONED}, iOS 27.0, Booted)" >> '${SIMLEASE_CORESIMULATOR_LOG}'
+sleep "\${1:-0}"
+SH
+    # The lease holder shutting the Simulator down itself, as CoreSimulator logs it.
+    FAKE_HOLDER_SHUTDOWN="${REBOOT_ROOT}/holder-shutdown"
+    cat > "$FAKE_HOLDER_SHUTDOWN" <<SH
+#!/bin/sh
+rm -f '${MARKER}'
+printf '%s\n' "Dec 11 15:24:00 Mac com.apple.CoreSimulator.simctl[\$\$] <Debug>: Shutdown requested: iPhone Clone Source (${CLONED}, iOS 27.0, Booted)" >> '${SIMLEASE_CORESIMULATOR_LOG}'
+SH
+    chmod +x "$FAKE_XCODEBUILD" "$FAKE_HOLDER_SHUTDOWN"
     wait_for_marker() {
         for _ in $(seq 1 50); do
             [[ ! -f "$MARKER" ]] || return 0
@@ -1256,15 +1275,30 @@ SH
         done
         return 1
     }
+    wait_for_rebooting() {
+        for _ in $(seq 1 50); do
+            compgen -G "${SIMLEASE_DIR}/signals/*.rebooting" >/dev/null && return 0
+            sleep 0.1
+        done
+        return 1
+    }
+    lease_owner() {
+        jq -r '.owner' "${SIMLEASE_DIR}/leases/${CLONED}.json" 2>/dev/null || printf 'none\n'
+    }
 
     REBOOT_LEASE="$("$LEASE_TOOL" acquire --owner clones --device "$CLONED" --boot-if-needed --ttl 120 --json)"
     REBOOT_TOKEN="$(jq -r '.token' <<<"$REBOOT_LEASE")"
+    REBOOT_HASH="$(printf '%s' "$REBOOT_TOKEN" | shasum -a 256 | awk '{print $1}')"
     [[ -f "$MARKER" ]] || fail 'the lease did not boot its Simulator'
 
     # xcodebuild shut it down during the command: booted again once the command ends.
-    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- sh -c "rm -f '$MARKER'; $XCODEBUILD_SHUTDOWN"
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- sh -c "'$FAKE_XCODEBUILD' 0"
     wait_for_marker || fail 'exec did not boot the Simulator xcodebuild shut down to clone it'
     grep -q "booted ${CLONED} (iPhone Clone Source) again" "$REBOOT_LOG" || fail 'the reboot was not logged'
+
+    # The same when the watcher saw that xcodebuild run under the command.
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- "$FAKE_XCODEBUILD" 2
+    wait_for_marker || fail 'exec did not boot the Simulator its own xcodebuild shut down'
 
     # A shutdown the lease holder makes itself stays, also through the next exec.
     "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- rm -f "$MARKER"
@@ -1276,21 +1310,113 @@ SH
     # SIMLEASE_REBOOT_AFTER_CLONES=0 leaves it shut down; the next exec still boots
     # it before its command runs, and says so.
     "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- touch "$MARKER"
-    SIMLEASE_REBOOT_AFTER_CLONES=0 "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- sh -c "rm -f '$MARKER'; $XCODEBUILD_SHUTDOWN"
+    SIMLEASE_REBOOT_AFTER_CLONES=0 "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- "$FAKE_XCODEBUILD" 0
     sleep 2
     [[ ! -f "$MARKER" ]] || fail 'SIMLEASE_REBOOT_AFTER_CLONES=0 still booted the Simulator'
     STATE="$("$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- sh -c "test -f '$MARKER' && echo booted" 2>"${REBOOT_ROOT}/exec.err")"
     [[ "$STATE" == 'booted' ]] || fail 'the next exec did not boot the Simulator before its command'
     grep -q 'xcodebuild shut iPhone Clone Source down to clone it' "${REBOOT_ROOT}/exec.err" || fail 'exec did not say why it booted the Simulator'
 
+    # Two runs in one lease. Only the run whose xcodebuild shut the Simulator
+    # down boots it again, once that run ends: a shorter run next to it ending
+    # first leaves it down, as xcodebuild may still be cloning it.
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- sh -c "sleep 1; '$FAKE_XCODEBUILD' 4" &
+    LONG_RUN=$!
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- sleep 2
+    sleep 2
+    [[ ! -f "$MARKER" ]] || fail 'a run that did not shut the Simulator down booted it while the other run cloned it'
+    wait "$LONG_RUN"
+    wait_for_marker || fail 'the run whose xcodebuild shut the Simulator down did not boot it again'
+
+    # A new run that starts while the other run's xcodebuild clones it leaves it down too.
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- "$FAKE_XCODEBUILD" 4 &
+    LONG_RUN=$!
+    sleep 2
+    [[ ! -f "$MARKER" ]] || fail 'the fake xcodebuild did not shut the Simulator down'
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- true
+    [[ ! -f "$MARKER" ]] || fail 'a new exec booted the Simulator while another run cloned it'
+    wait "$LONG_RUN"
+    wait_for_marker || fail 'the cloning run did not boot the Simulator again after a second exec'
+
+    # The lease holder shut it down after xcodebuild did: that stays.
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- sh -c "'$FAKE_XCODEBUILD' 1; sleep 1; '$FAKE_HOLDER_SHUTDOWN'"
+    sleep 2.5
+    [[ ! -f "$MARKER" ]] || fail 'exec booted a Simulator the lease holder shut down after xcodebuild'
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- touch "$MARKER"
+
+    # A reboot marker left behind (by a watcher that died, or SimLease 0.4.0's
+    # empty one) does not make exec or release wait.
+    sh -c 'exit 0' &
+    DEAD_PID=$!
+    wait "$DEAD_PID" || true
+    printf '%s %s\n' "$DEAD_PID" "$REBOOT_HASH" > "${SIMLEASE_DIR}/signals/${REBOOT_HASH}.rebooting"
+    STARTED=$SECONDS
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- true
+    [[ $(( SECONDS - STARTED )) -lt 5 ]] || fail 'exec waited for a reboot marker whose process is gone'
+    : > "${SIMLEASE_DIR}/signals/${REBOOT_HASH}.rebooting"
+    STARTED=$SECONDS
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- true
+    [[ $(( SECONDS - STARTED )) -lt 5 ]] || fail 'exec waited for an empty reboot marker'
+    printf '%s %s\n' "$$" "0000other" > "${SIMLEASE_DIR}/signals/${REBOOT_HASH}.rebooting"
+    STARTED=$SECONDS
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- true
+    [[ $(( SECONDS - STARTED )) -lt 5 ]] || fail 'exec waited for a reboot marker naming another token'
+
     # Release removes the lease's reboot state.
+    STARTED=$SECONDS
     "$LEASE_TOOL" release --token "$REBOOT_TOKEN" >/dev/null
+    [[ $(( SECONDS - STARTED )) -lt 5 ]] || fail 'release waited for a stale reboot marker'
     REBOOT_TOKEN=''
     for _ in $(seq 1 50); do
         compgen -G "${SIMLEASE_DIR}/signals/*.log-offset" >/dev/null || break
         sleep 0.2
     done
     ! compgen -G "${SIMLEASE_DIR}/signals/*.log-offset" >/dev/null || fail 'release left the reboot state behind'
+    ! compgen -G "${SIMLEASE_DIR}/signals/*.rebooting" >/dev/null || fail 'release left a reboot marker behind'
+    ! compgen -G "${SIMLEASE_DIR}/signals/*.exec.*" >/dev/null || fail 'release left a run file behind'
+
+    # Release while exec boots the Simulator again: release waits for that boot,
+    # then shuts down the Simulator SimLease booted. The next lease gets it and
+    # nothing from the old lease shuts it down under the new one.
+    reboot_then_release() {
+        REBOOT_TOKEN="$("$LEASE_TOOL" acquire --owner agent-a --device "$CLONED" --boot-if-needed --ttl 120 --json | jq -r '.token')"
+        [[ -f "$MARKER" ]] || fail 'the lease did not boot its Simulator'
+        SIMLEASE_TEST_BOOT_DELAY_SECONDS=3 "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- "$FAKE_XCODEBUILD" 0
+        wait_for_rebooting || fail 'exec did not start booting the Simulator again'
+        "$LEASE_TOOL" release --token "$REBOOT_TOKEN" >/dev/null 2>"${REBOOT_ROOT}/release.err" || fail 'release failed during a reboot'
+        REBOOT_TOKEN=''
+    }
+    reboot_then_release
+    grep -q 'waiting while iPhone Clone Source boots again' "${REBOOT_ROOT}/release.err" || fail 'release did not wait for the reboot'
+    OTHER_TOKEN="$("$LEASE_TOOL" acquire --owner agent-b --device "$CLONED" --boot-if-needed --ttl 120 --wait 30 --json | jq -r '.token')"
+    sleep 4
+    [[ "$(lease_owner)" == 'agent-b' ]] || fail 'the next lease lost its Simulator after a reboot in the old lease'
+    [[ -f "$MARKER" ]] || fail "a reboot in the old lease shut the next lease's Simulator down"
+    "$LEASE_TOOL" release --token "$OTHER_TOKEN" >/dev/null
+    OTHER_TOKEN=''
+    [[ ! -f "$MARKER" ]] || fail 'release left the Simulator SimLease booted running'
+
+    # Released during the reboot and nobody leases it next: it ends shut down.
+    reboot_then_release
+    sleep 4
+    [[ "$(lease_owner)" == 'none' ]] || fail 'a lease was left after the release'
+    [[ ! -f "$MARKER" ]] || fail 'a reboot during release left a booted Simulator with no lease'
+
+    # Even when release and the guard give up waiting (1 s here), the reboot
+    # never shuts down a Simulator another lease holds, and shuts down one that
+    # no lease holds.
+    export SIMLEASE_REBOOT_WAIT_SECONDS=1
+    reboot_then_release
+    OTHER_TOKEN="$("$LEASE_TOOL" acquire --owner agent-b --device "$CLONED" --boot-if-needed --ttl 120 --wait 30 --json | jq -r '.token')"
+    sleep 5
+    [[ "$(lease_owner)" == 'agent-b' && -f "$MARKER" ]] || fail "a late reboot shut down the next lease's Simulator"
+    grep -q 'another lease holds it now; left alone' "$REBOOT_LOG" || fail 'the late reboot did not log that it left the next lease alone'
+    "$LEASE_TOOL" release --token "$OTHER_TOKEN" >/dev/null
+    OTHER_TOKEN=''
+    reboot_then_release
+    sleep 5
+    [[ "$(lease_owner)" == 'none' && ! -f "$MARKER" ]] || fail 'a late reboot left a booted Simulator with no lease'
+    grep -q 'booted again after its lease ended; shut it down again' "$REBOOT_LOG" || fail 'the late reboot did not log the shutdown'
 )
 
 # simlease run / stop with a fake flutter: it prints what flutter run prints
@@ -1310,7 +1436,11 @@ SH
 [[ "$3" == "${SIMULATOR_UDID:-${ANDROID_SERIAL:-}}" ]] && echo "device ok: $3" || echo "device WRONG: $3"
 echo "cwd: $PWD"
 while [[ $# -gt 0 ]]; do
-    case "$1" in --pid-file) echo $$ > "$2"; shift ;; --fail) echo "Error: build failed"; exit 1 ;; esac
+    case "$1" in
+        --pid-file) echo $$ > "$2"; shift ;;
+        --fail) echo "Error: build failed"; exit 1 ;;
+        --hang) echo "Running Xcode build..."; trap 'exit 0' TERM; while true; do sleep 0.2; done ;;
+    esac
     shift
 done
 trap 'echo "Performing hot reload... reloaded"' USR1
@@ -1333,6 +1463,7 @@ FAKE
         printf '%s\n' "$newest"
     }
     run_state() { jq -r ".$1 // empty" "$(newest_run)"; }
+    leases_held() { "$LEASE_TOOL" status --json | jq '[.devices[] | select(.lease != null)] | length'; }
 
     cd "${RUN_ROOT_DIR}/other"
     OUTPUT="$("$LEASE_TOOL" run --token-file "$RUN_TOKEN" --owner runner --ttl 60 --session-pid none \
@@ -1360,7 +1491,8 @@ FAKE
     [[ "$("$LEASE_TOOL" status --json | jq '[.devices[] | select(.lease != null)] | length')" == '0' ]] \
         || fail 'stop did not release the lease'
 
-    # flutter failing before the app is up: a clear error with the log's end; the lease stays.
+    # flutter failing before the app is up: a clear error with the log's end, and
+    # the lease run took for it goes back to the pool at once.
     rm -f "$RUN_TOKEN"
     if ERR="$("$LEASE_TOOL" run --token-file "$RUN_TOKEN" --owner runner --ttl 60 --session-pid none \
         --project "$PROJECT" -- --fail 2>&1)"; then
@@ -1368,8 +1500,45 @@ FAKE
     fi
     grep -q 'ended before the app was up' <<<"$ERR" || fail "run did not say flutter ended: $ERR"
     grep -q 'Error: build failed' <<<"$ERR" || fail "run did not show why flutter failed: $ERR"
+    grep -q 'released the lease' <<<"$ERR" || fail "run did not say it released the lease: $ERR"
+    [[ "$(leases_held)" == '0' ]] || fail 'a run that failed to start kept the lease it took'
+    [[ "$(run_state endReason)" == 'failed-to-start' ]] || fail 'the run did not record that it failed to start'
     STOPPED="$("$LEASE_TOOL" stop --token-file "$RUN_TOKEN")"
-    grep -q 'Released' <<<"$STOPPED" || fail 'stop did not release a failed run'"'"'s lease'
+    grep -q 'No run was going' <<<"$STOPPED" || fail "stop found a run after a failed start: $STOPPED"
+
+    # The same with a lease the agent took itself: that lease stays theirs.
+    rm -f "$RUN_TOKEN"
+    "$LEASE_TOOL" acquire --owner runner --ttl 60 --token-file "$RUN_TOKEN" --json >/dev/null
+    if ERR="$("$LEASE_TOOL" run --token-file "$RUN_TOKEN" --session-pid none --project "$PROJECT" -- --fail 2>&1)"; then
+        fail 'run reported success when flutter failed'
+    fi
+    grep -q 'stays yours' <<<"$ERR" || fail "run did not say the lease stays: $ERR"
+    [[ "$(leases_held)" == '1' ]] || fail "a failed run released a lease it did not take"
+
+    # The app never comes up: --ready-timeout stops the run; a lease run took goes back.
+    "$LEASE_TOOL" release --token-file "$RUN_TOKEN" >/dev/null
+    rm -f "$RUN_TOKEN"
+    if ERR="$("$LEASE_TOOL" run --token-file "$RUN_TOKEN" --owner runner --ttl 60 --session-pid none \
+        --ready-timeout 3 --project "$PROJECT" -- --hang 2>&1)"; then
+        fail 'run reported success when the app never came up'
+    fi
+    grep -q 'was not up after 3 s' <<<"$ERR" || fail "run did not say the app was not up: $ERR"
+    [[ "$(leases_held)" == '0' ]] || fail 'a run that timed out kept the lease it took'
+    ! pgrep -f -- "--pid-file ${SIMLEASE_DIR}/runs/" >/dev/null || fail 'a run that timed out left flutter running'
+
+    # stop still ends the run when its supervisor died and left flutter running.
+    rm -f "$RUN_TOKEN"
+    "$LEASE_TOOL" run --token-file "$RUN_TOKEN" --owner runner --ttl 60 --session-pid none \
+        --project "$PROJECT" >/dev/null || fail 'run did not start the app'
+    FLUTTER_PID="$(cat "$(dirname "$(newest_run)")/flutter.pid")"
+    kill -KILL "$(run_state supervisorPid)"
+    sleep 0.5
+    kill -0 "$FLUTTER_PID" 2>/dev/null || fail 'the fake flutter ended with its supervisor'
+    STOPPED="$("$LEASE_TOOL" stop --token-file "$RUN_TOKEN")"
+    grep -q 'Stopped the run' <<<"$STOPPED" || fail "stop did not stop a run whose supervisor died: $STOPPED"
+    for _ in $(seq 1 25); do kill -0 "$FLUTTER_PID" 2>/dev/null || break; sleep 0.2; done
+    ! kill -0 "$FLUTTER_PID" 2>/dev/null || fail 'stop left flutter running after its supervisor died'
+    [[ "$(leases_held)" == '0' ]] || fail 'stop did not release the lease of a run whose supervisor died'
 
     # The run stops, and releases its lease, when the session that started it ends.
     sleep 300 &

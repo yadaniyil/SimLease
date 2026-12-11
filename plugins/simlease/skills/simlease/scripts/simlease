@@ -958,7 +958,8 @@ cleanup_stale_metadata_under_lock() {
     if [[ "$booted_by_simlease" == "true" ]]; then
         shutdown_device "$udid"
     fi
-    rm -f "$metadata" "${SIGNAL_DIR}/${expected_token_hash}.log-offset" "${SIGNAL_DIR}/${expected_token_hash}.rebooting"
+    rm -f "$metadata" "${SIGNAL_DIR}/${expected_token_hash}.log-offset" "${SIGNAL_DIR}/${expected_token_hash}.rebooting" \
+        "${SIGNAL_DIR}/${expected_token_hash}".exec.*
     remove_launchd_job "$guard_label"
     if [[ "$booted_by_simlease" == "true" ]]; then
         clean_posters_now "$udid" "$device_name" release || true
@@ -1049,6 +1050,11 @@ guard_cleanup() {
     local booted_by_simlease
 
     if [[ -f "$metadata" ]] && jq -e --arg tokenHash "$hashed_token" '.tokenHash == $tokenHash' "$metadata" >/dev/null 2>&1; then
+        # A lease that ends (expires, or a release that came in just now) while
+        # exec boots its Simulator again after xcodebuild cloned it: let that
+        # boot finish first, holding the device lock, so the shutdown below sees
+        # the Simulator as it is and no new lease can get it in between.
+        wait_for_reboot "$hashed_token" "" || true
         udid="$(jq -r '.udid' "$metadata")"
         device_name="$(jq -r '.deviceName // empty' "$metadata")"
         booted_by_simlease="$(jq -r '.bootedBySimLease // false' "$metadata")"
@@ -1063,7 +1069,8 @@ guard_cleanup() {
         fi
     fi
     rm -f "$ready_file" "$acknowledged_file" "$release_file" \
-        "${SIGNAL_DIR}/${hashed_token}.log-offset" "${SIGNAL_DIR}/${hashed_token}.rebooting"
+        "${SIGNAL_DIR}/${hashed_token}.log-offset" "${SIGNAL_DIR}/${hashed_token}.rebooting" \
+        "${SIGNAL_DIR}/${hashed_token}".exec.*
 }
 
 guard_lease() {
@@ -1200,6 +1207,8 @@ try_acquire_device() {
     )
     [[ -z "${SIMLEASE_TEST_SIMULATOR_DEVICES_DIR:-}" ]] \
         || guard_environment+=("SIMLEASE_TEST_SIMULATOR_DEVICES_DIR=${SIMLEASE_TEST_SIMULATOR_DEVICES_DIR}")
+    [[ -z "${SIMLEASE_REBOOT_WAIT_SECONDS:-}" ]] \
+        || guard_environment+=("SIMLEASE_REBOOT_WAIT_SECONDS=${SIMLEASE_REBOOT_WAIT_SECONDS}")
     if [[ -n "${SIMLEASE_TEST_DEVICE_STATE_DIR:-}" ]]; then
         guard_environment+=("SIMLEASE_TEST_DEVICE_STATE_DIR=${SIMLEASE_TEST_DEVICE_STATE_DIR}")
         guard_environment+=("SIMLEASE_TEST_BOOT_DELAY_SECONDS=${SIMLEASE_TEST_BOOT_DELAY_SECONDS:-0}")
@@ -1785,14 +1794,27 @@ release_lease() {
     initialize_directories
     hashed_token="$(token_hash "$token")"
     metadata="$(find_metadata_by_token_hash "$hashed_token")" || fail 'lease token is invalid or no longer active'
-    udid="$(jq -r '.udid' "$metadata")"
-    device_name="$(jq -r '.deviceName' "$metadata")"
-    booted_by_simlease="$(jq -r '.bootedBySimLease // false' "$metadata")"
+    # The lease can end between finding it and reading it (its run released it).
+    udid="$(jq -r '.udid' "$metadata" 2>/dev/null)" || fail 'lease token is invalid or no longer active'
+    device_name="$(jq -r '.deviceName' "$metadata" 2>/dev/null)" || fail 'lease token is invalid or no longer active'
+    booted_by_simlease="$(jq -r '.bootedBySimLease // false' "$metadata" 2>/dev/null)" || fail 'lease token is invalid or no longer active'
     touch_derived_data "$metadata"
+    # exec may be booting the Simulator again after xcodebuild cloned it. Release
+    # only after that boot: the guard then shuts down what SimLease booted, and
+    # the next lease never meets a boot that belongs to this one.
+    wait_for_reboot "$hashed_token" "$device_name" || true
     release_file="${SIGNAL_DIR}/${hashed_token}.release"
     : > "$release_file"
 
+    # The guard also waits for such a boot (one that started just now).
     for _attempt in $(seq 1 300); do
+        [[ ! -f "$metadata" ]] && break
+        sleep 0.1
+    done
+    while [[ -f "$metadata" ]] && reboot_marker_is_live "$hashed_token"; do
+        sleep 0.5
+    done
+    for _attempt in $(seq 1 100); do
         [[ ! -f "$metadata" ]] && break
         sleep 0.1
     done
@@ -1839,83 +1861,274 @@ coresimulator_log_size() {
     /usr/bin/stat -f '%z' "$CORESIMULATOR_LOG" 2>/dev/null || printf '0'
 }
 
-# Whether xcodebuild (or Xcode) asked CoreSimulator to shut this Simulator
-# down since the log held $2 bytes. Parallel testing does that to clone it.
-xcode_shut_down_since() {
+# Every client's request to shut this Simulator down since the log held $2
+# bytes, oldest first, as "process pid": xcodebuild cloning it, simctl, Xcode.
+# CoreSimulatorService logs each request a second time; those lines are skipped.
+shutdown_requests_since() {
     local udid="$1"
     local offset="$2"
-    [[ -f "$CORESIMULATOR_LOG" && "$offset" =~ ^[0-9]+$ ]] || return 1
-    # A smaller log was rotated meanwhile: read all of the new one.
+    [[ -f "$CORESIMULATOR_LOG" && "$offset" =~ ^[0-9]+$ ]] || return 0
     [[ "$(coresimulator_log_size)" -ge "$offset" ]] || offset=0
-    # Not a pipe: with pipefail, grep -q stopping early would fail tail.
-    grep -E -q "com\.apple\.dt\.(xcodebuild|Xcode)\[[0-9]+\][^:]*: Shutdown requested: .*\(${udid}, " \
-        < <(tail -c "+$(( offset + 1 ))" "$CORESIMULATOR_LOG" 2>/dev/null)
+    { tail -c "+$(( offset + 1 ))" "$CORESIMULATOR_LOG" 2>/dev/null || true; } \
+        | { grep -E ": Shutdown requested: .*\(${udid}, " || true; } \
+        | sed -E -n 's/^.* ([^ []+)\[([0-9]+)\] <[A-Za-z]+>: Shutdown requested: .*$/\1 \2/p' \
+        | { grep -v '^CoreSimulatorService ' || true; }
 }
 
-# Boots the leased Simulator again when xcodebuild shut it down to clone it
-# since the log held $4 bytes, and the lease still holds it. Quiet; never fails.
-# Arguments: token hash, UDID, name, log offset, and "say" to tell stderr.
+# Whether process $1 is $2 or runs under it.
+pid_is_under() {
+    local pid="$1"
+    local ancestor="$2"
+    local _step
+    for _step in $(seq 1 64); do
+        [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || return 1
+        [[ "$pid" != "$ancestor" ]] || return 0
+        pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+    done
+    return 1
+}
+
+# Whether a process runs (a zombie waiting for its parent does not).
+process_is_running() {
+    [[ "$1" =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null \
+        && [[ "$(ps -o stat= -p "$1" 2>/dev/null || true)" != Z* ]]
+}
+
+# Each exec on a booted Simulator has a watcher and a file
+# SIGNAL_DIR/<token hash>.exec.<command pid> holding "<watcher pid> <log offset>".
+# The watcher removes it when it is done. A file whose watcher died is stale.
+exec_watcher_pid() {
+    local file="$1"
+    local watcher_pid=""
+    IFS=' ' read -r watcher_pid _ < "$file" 2>/dev/null || true
+    printf '%s\n' "$watcher_pid"
+}
+
+# Whether another exec's watcher on this lease ($2 is this run's command pid)
+# is still at work: its run goes on, or it is about to boot the Simulator again.
+other_clone_watchers() {
+    local hashed_token="$1"
+    local run_pid="$2"
+    local file
+    for file in "${SIGNAL_DIR}/${hashed_token}".exec.*; do
+        [[ -f "$file" ]] || continue
+        [[ "${file##*.exec.}" != "$run_pid" ]] || continue
+        process_is_running "$(exec_watcher_pid "$file")" && return 0
+    done
+    return 1
+}
+
+# Whether a run on this lease has ended and its watcher has not decided yet.
+finished_run_pending() {
+    local hashed_token="$1"
+    local file
+    for file in "${SIGNAL_DIR}/${hashed_token}".exec.*; do
+        [[ -f "$file" ]] || continue
+        process_is_running "${file##*.exec.}" && continue
+        process_is_running "$(exec_watcher_pid "$file")" && return 0
+        rm -f "$file"
+    done
+    return 1
+}
+
+# The marker SIGNAL_DIR/<token hash>.rebooting says "<pid> <token hash>" while
+# that process boots the lease's Simulator again. One whose process is gone, or
+# that names another token (or nothing: SimLease 0.4.0 left it empty), is stale.
+reboot_marker_is_live() {
+    local hashed_token="$1"
+    local marker="${SIGNAL_DIR}/${hashed_token}.rebooting"
+    local owner_pid=""
+    local owner_hash=""
+    [[ -f "$marker" ]] || return 1
+    IFS=' ' read -r owner_pid owner_hash < "$marker" 2>/dev/null || true
+    [[ "$owner_hash" == "$hashed_token" ]] && process_is_running "$owner_pid"
+}
+
+# Puts the marker down for process $2. Fails when another process holds a live one.
+claim_reboot_marker() {
+    local hashed_token="$1"
+    local owner_pid="$2"
+    local marker="${SIGNAL_DIR}/${hashed_token}.rebooting"
+    local temporary="${marker}.${owner_pid}.$$"
+    printf '%s %s\n' "$owner_pid" "$hashed_token" > "$temporary" 2>/dev/null || return 1
+    # A hard link appears whole or not at all, and never replaces a marker.
+    if ! ln "$temporary" "$marker" 2>/dev/null; then
+        if reboot_marker_is_live "$hashed_token"; then
+            rm -f "$temporary"
+            return 1
+        fi
+        rm -f "$marker"
+        if ! ln "$temporary" "$marker" 2>/dev/null; then
+            rm -f "$temporary"
+            return 1
+        fi
+    fi
+    rm -f "$temporary"
+}
+
+# Waits, at most $3 seconds, while the lease's Simulator boots again; says so
+# once when $2 names it. Fails if the boot is still going at the end.
+wait_for_reboot() {
+    local hashed_token="$1"
+    local name="$2"
+    local deadline=$(( $(date +%s) + ${3:-$REBOOT_WAIT_SECONDS} ))
+    local said=false
+    while reboot_marker_is_live "$hashed_token"; do
+        if [[ "$said" == "false" && -n "$name" ]]; then
+            printf 'simlease: waiting while %s boots again after xcodebuild cloned it\n' "$name" >&2
+            said=true
+        fi
+        [[ "$(date +%s)" -lt "$deadline" ]] || return 1
+        sleep 0.5
+    done
+}
+
+# Whether the Simulator is down because a clone shutdown this run caused, with
+# nothing asking for a shutdown after it. $3 lists the xcodebuild PIDs the
+# watcher saw running under this run ($4). A shutdown by an xcodebuild nobody
+# saw (a run shorter than a second) counts only once that xcodebuild has ended
+# and no other run on this lease could have started it.
+clone_shutdown_to_undo() {
+    local udid="$1"
+    local offset="$2"
+    local mine="$3"
+    local run_pid="$4"
+    local hashed_token="$5"
+    local last
+    local process
+    local pid
+    last="$(shutdown_requests_since "$udid" "$offset" | tail -n 1)"
+    [[ -n "$last" ]] || return 1
+    process="${last% *}"
+    pid="${last##* }"
+    # The lease holder (simctl) or anything else shut it down last: that stays.
+    [[ "$process" == 'com.apple.dt.xcodebuild' || "$process" == 'com.apple.dt.Xcode' ]] || return 1
+    [[ " ${mine} " != *" ${pid} "* ]] || return 0
+    ! process_is_running "$pid" || return 1
+    ! other_clone_watchers "$hashed_token" "$run_pid"
+}
+
+# Boots the leased Simulator again when a clone shutdown this run caused left
+# it down (see clone_shutdown_to_undo) and the lease still holds it. Quiet;
+# never fails. Arguments: token hash, UDID, name, log offset, the PID that owns
+# the reboot marker, the run's command PID, the xcodebuild PIDs seen under it,
+# and "say" to tell stderr.
 restore_after_test_clones() {
     local hashed_token="$1"
     local udid="$2"
     local name="$3"
     local offset="$4"
-    local say="${5:-}"
+    local owner_pid="$5"
+    local run_pid="$6"
+    local mine="$7"
+    local say="${8:-}"
     local marker="${SIGNAL_DIR}/${hashed_token}.rebooting"
     local metadata
+    local booted_by_simlease
+    local action
     [[ "${SIMLEASE_REBOOT_AFTER_CLONES:-1}" != "0" ]] || return 0
+    process_is_running "$owner_pid" || return 0
     simulator_is_down "$udid" || return 0
-    xcode_shut_down_since "$udid" "$offset" || return 0
-    metadata="$(find_metadata_by_token_hash "$hashed_token")" || return 0
-    [[ "$say" != "say" ]] || printf 'simlease: xcodebuild shut %s down to clone it for parallel testing; booting it again\n' "$name" >&2
-    : > "$marker"
-    boot_device "$udid" "$name" >/dev/null 2>&1 || true
-    rm -f "$marker"
-    # Released while it booted: the release found it shut down, so shut it down again.
-    if ! find_metadata_by_token_hash "$hashed_token" >/dev/null \
-        && [[ "$(jq -r '.bootedBySimLease // false' "$metadata" 2>/dev/null || printf 'false')" == "true" ]]; then
-        shutdown_device "$udid"
+    clone_shutdown_to_undo "$udid" "$offset" "$mine" "$run_pid" "$hashed_token" || return 0
+    # Another watcher on this lease is booting it already.
+    claim_reboot_marker "$hashed_token" "$owner_pid" || return 0
+    # Checked with the marker down: release and the lease's guard wait for the
+    # marker, so this lease ends now only if they gave up waiting.
+    if ! metadata="$(find_metadata_by_token_hash "$hashed_token")"; then
+        rm -f "$marker"
         return 0
     fi
-    # That shutdown is dealt with: a later one the lease holder makes itself stays.
-    coresimulator_log_size > "${SIGNAL_DIR}/${hashed_token}.log-offset" 2>/dev/null || true
-    printf '%s booted %s (%s) again after xcodebuild cloned it\n' "$(utc_timestamp "$(date +%s)")" "$udid" "$name" \
+    booted_by_simlease="$(jq -r '.bootedBySimLease // false' "$metadata" 2>/dev/null || printf 'false')"
+    [[ "$say" != "say" ]] || printf 'simlease: xcodebuild shut %s down to clone it for parallel testing; booting it again\n' "$name" >&2
+    boot_device "$udid" "$name" >/dev/null 2>&1 || true
+    if jq -e --arg tokenHash "$hashed_token" '.tokenHash == $tokenHash' "$(metadata_path_for_udid "$udid")" >/dev/null 2>&1; then
+        # That shutdown is dealt with: a later one the lease holder makes itself stays.
+        coresimulator_log_size > "${SIGNAL_DIR}/${hashed_token}.log-offset" 2>/dev/null || true
+        rm -f "$marker"
+        printf '%s booted %s (%s) again after xcodebuild cloned it\n' "$(utc_timestamp "$(date +%s)")" "$udid" "$name" \
+            >> "$REBOOT_LOG_PATH" 2>/dev/null || true
+        trim_log "$REBOOT_LOG_PATH"
+        return 0
+    fi
+    rm -f "$marker"
+    # The lease ended while it booted. A new lease (another token) holds the
+    # Simulator now: never touch it. With no lease, put the Simulator back the
+    # way the release left it: shut down if SimLease booted it for this lease.
+    if [[ -f "$(metadata_path_for_udid "$udid")" ]]; then
+        action='another lease holds it now; left alone'
+    elif [[ "$booted_by_simlease" == "true" ]]; then
+        # Under the device lock, so no new lease can start in between.
+        lockf -t 30 -k "$(lock_path_for_udid "$udid")" "$SCRIPT_PATH" __shut-down-unleased "$udid" >/dev/null 2>&1 || true
+        action='shut it down again'
+    else
+        action='left booted, as the lease found it'
+    fi
+    printf '%s %s (%s) booted again after its lease ended; %s\n' "$(utc_timestamp "$(date +%s)")" "$udid" "$name" "$action" \
         >> "$REBOOT_LOG_PATH" 2>/dev/null || true
     trim_log "$REBOOT_LOG_PATH"
 }
 
-# Runs in the background while exec's command runs; restores the Simulator once it ends.
+# Under the device lock: shuts a Simulator down when no lease holds it.
+shut_down_unleased() {
+    local udid="$1"
+    [[ ! -f "$(metadata_path_for_udid "$udid")" ]] || return 0
+    shutdown_device "$udid"
+}
+
+# Runs in the background while exec's command ($2) runs. Notes every xcodebuild
+# that asks to shut the Simulator down while it runs under that command, then,
+# once the command ends, boots the Simulator again if that left it down.
 watch_for_test_clones() {
     local hashed_token="$1"
     local watched_pid="$2"
     local udid="$3"
     local name="$4"
     local offset="$5"
-    while kill -0 "$watched_pid" 2>/dev/null; do
-        [[ "$(ps -o stat= -p "$watched_pid" 2>/dev/null || true)" != Z* ]] || break
+    local exec_file="${SIGNAL_DIR}/${hashed_token}.exec.${watched_pid}"
+    local position="$offset"
+    local mine=""
+    local size
+    local line
+    local pid
+    while process_is_running "$watched_pid"; do
         sleep 1
+        size="$(coresimulator_log_size)"
+        [[ "$size" -ge "$position" ]] || position=0
+        [[ "$size" -gt "$position" ]] || continue
+        while IFS= read -r line; do
+            pid="${line##* }"
+            [[ "$line" == com.apple.dt.xcodebuild* && " ${mine} " != *" ${pid} "* ]] || continue
+            ! pid_is_under "$pid" "$watched_pid" || mine="${mine} ${pid}"
+        done < <(shutdown_requests_since "$udid" "$position")
+        position="$size"
     done
-    restore_after_test_clones "$hashed_token" "$udid" "$name" "$offset"
+    restore_after_test_clones "$hashed_token" "$udid" "$name" "$offset" \
+        "$(exec_watcher_pid "$exec_file")" "$watched_pid" "$mine"
+    rm -f "$exec_file"
 }
 
-# Before exec's command: finish a restore the last command's watcher started,
-# or do it now if the watcher has not got to it yet.
+# Before exec's command: wait for the watcher of a run that just ended to
+# decide, and for a boot one started. Then catch up on a clone shutdown no
+# watcher dealt with (SIMLEASE_REBOOT_AFTER_CLONES=0, a watcher that died),
+# unless another run on this lease is still going: its xcodebuild may be
+# cloning the Simulator right now.
 settle_after_test_clones() {
     local hashed_token="$1"
     local udid="$2"
     local name="$3"
-    local marker="${SIGNAL_DIR}/${hashed_token}.rebooting"
     local offset_file="${SIGNAL_DIR}/${hashed_token}.log-offset"
     local deadline=$(( $(date +%s) + REBOOT_WAIT_SECONDS ))
-    if [[ -f "$marker" ]]; then
-        printf 'simlease: waiting while %s boots again after xcodebuild cloned it\n' "$name" >&2
-        while [[ -f "$marker" && "$(date +%s)" -lt "$deadline" ]]; do
-            sleep 0.5
-        done
-        return 0
-    fi
+    local said=false
+    while finished_run_pending "$hashed_token" || reboot_marker_is_live "$hashed_token"; do
+        if [[ "$said" == "false" ]] && reboot_marker_is_live "$hashed_token"; then
+            printf 'simlease: waiting while %s boots again after xcodebuild cloned it\n' "$name" >&2
+            said=true
+        fi
+        [[ "$(date +%s)" -lt "$deadline" ]] || break
+        sleep 0.5
+    done
     [[ -f "$offset_file" ]] || return 0
-    restore_after_test_clones "$hashed_token" "$udid" "$name" "$(cat "$offset_file" 2>/dev/null || printf 'x')" say
+    restore_after_test_clones "$hashed_token" "$udid" "$name" "$(cat "$offset_file" 2>/dev/null || printf 'x')" "$$" "$$" "" say
 }
 
 execute_with_lease() {
@@ -1923,6 +2136,7 @@ execute_with_lease() {
     local hashed_token
     local metadata
     local renew_interval
+    local log_offset
 
     case "${1:-}" in
         --token) [[ $# -ge 2 ]] || fail '--token requires a value'; token="$2" ;;
@@ -1960,10 +2174,11 @@ execute_with_lease() {
         if [[ "${SIMLEASE_REBOOT_AFTER_CLONES:-1}" != "0" ]] && simulator_is_booted "$SIMULATOR_UDID"; then
             # Where CoreSimulator's log stands now: a shutdown xcodebuild asks for
             # later shows up after this point.
-            coresimulator_log_size > "${SIGNAL_DIR}/${hashed_token}.log-offset" 2>/dev/null || true
-            watch_for_test_clones "$hashed_token" "$$" "$SIMULATOR_UDID" "$SIMULATOR_NAME" \
-                "$(cat "${SIGNAL_DIR}/${hashed_token}.log-offset" 2>/dev/null || printf '0')" \
+            log_offset="$(coresimulator_log_size)"
+            printf '%s\n' "$log_offset" > "${SIGNAL_DIR}/${hashed_token}.log-offset" 2>/dev/null || true
+            watch_for_test_clones "$hashed_token" "$$" "$SIMULATOR_UDID" "$SIMULATOR_NAME" "$log_offset" \
                 </dev/null >/dev/null 2>&1 &
+            printf '%s %s\n' "$!" "$log_offset" > "${SIGNAL_DIR}/${hashed_token}.exec.$$" 2>/dev/null || true
         fi
     fi
     # Without this, a `flutter run` longer than the TTL loses its Simulator:
@@ -3106,26 +3321,56 @@ flutter_command_for() {
     printf 'flutter\n'
 }
 
-# Ends a run: TERM to its whole process group, then KILL after 15 s.
+# The process group of a run: its supervisor leads it, and flutter and its
+# builds run in it. Found by the supervisor's PID even after the supervisor
+# died, while a process of this run (one that names the run folder) is in it.
+run_group_id() {
+    local run_dir="$1"
+    local pgid
+    pgid="$(jq -r '.supervisorPid // empty' "${run_dir}/run.json" 2>/dev/null || true)"
+    [[ "$pgid" =~ ^[0-9]+$ && "$pgid" -gt 1 ]] || return 1
+    ps -A -o pgid=,command= 2>/dev/null \
+        | awk -v group="$pgid" -v dir="$run_dir" '$1 == group && index($0, dir) { found = 1 } END { exit !found }' \
+        || return 1
+    printf '%s\n' "$pgid"
+}
+
+# Ends a run: TERM to its whole process group, then KILL after 15 s. Works
+# with a dead supervisor too. Fails when nothing of the run was running.
 stop_run_processes() {
     local run_dir="$1"
     local pid
+    local stopped=1
     local _attempt
-    pid="$(run_supervisor_pid "$run_dir")" || return 0
-    kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-    for _attempt in $(seq 1 150); do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 0.1
-    done
-    if kill -0 "$pid" 2>/dev/null; then
-        kill -KILL -- "-${pid}" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    if pid="$(run_group_id "$run_dir")"; then
+        stopped=0
+        kill -TERM -- "-${pid}" 2>/dev/null || true
+        for _attempt in $(seq 1 150); do
+            kill -0 -- "-${pid}" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 -- "-${pid}" 2>/dev/null; then
+            kill -KILL -- "-${pid}" 2>/dev/null || true
+        fi
+    elif pid="$(run_supervisor_pid "$run_dir")"; then
+        # A supervisor that could not get a process group of its own.
+        stopped=0
+        kill -TERM "$pid" 2>/dev/null || true
+        for _attempt in $(seq 1 150); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        ! kill -0 "$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
     fi
     # Anything of the run's that left the group: the flutter process itself.
     pid="$(cat "${run_dir}/flutter.pid" 2>/dev/null || true)"
-    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null \
+        && [[ "$(ps -o command= -p "$pid" 2>/dev/null || true)" == *"$run_dir"* ]]; then
         kill -TERM "$pid" 2>/dev/null || true
+        stopped=0
     fi
     rm -f "${run_dir}/flutter.pid"
+    return "$stopped"
 }
 
 run_json_update() {
@@ -3167,7 +3412,13 @@ run_supervise() {
     while IFS= read -r line; do command+=("$line"); done < <(jq -r '.flutter[]' "$run_json")
     while IFS= read -r line; do extra+=("$line"); done < <(jq -r '.args[]' "$run_json")
 
-    cd "$project" || exit 1
+    if ! cd "$project" 2>/dev/null; then
+        printf '[simlease run] %s: cannot open the project %s\n' "$(utc_timestamp "$(date +%s)")" "$project" >> "$log"
+        run_json_update "$run_dir" '.ended = true | .endReason = "failed-to-start" | .exitStatus = 1'
+        [[ "$(jq -r '.leasedByRun // false' "$run_json")" != "true" ]] \
+            || "$SCRIPT_PATH" release --token-file "$token_file" >> "$log" 2>&1 || true
+        exit 1
+    fi
     # simlease stop: TERM reaches the whole group; record why the run ended.
     trap 'trap "" TERM INT HUP; kill -TERM -- "-$$" 2>/dev/null
           printf "[simlease run] %s: run stopped\n" "$(utc_timestamp "$(date +%s)")" >> "$log"
@@ -3197,6 +3448,12 @@ run_supervise() {
         status=143
     else
         wait "$child" || status=$?
+        # flutter ended before the app was up (a build error, a missing project,
+        # no device): give back a lease that run took for this run.
+        if ! grep -E -q 'Dart VM Service on .* is available at: ' "$log" 2>/dev/null; then
+            reason='failed-to-start'
+            [[ "$(jq -r '.leasedByRun // false' "$run_json")" != "true" ]] || release_lease=true
+        fi
     fi
     printf '[simlease run] %s: run ended (%s, exit %s)\n' "$(utc_timestamp "$(date +%s)")" "$reason" "$status" >> "$log"
     # shellcheck disable=SC2016 # jq variables
@@ -3292,7 +3549,7 @@ wait_until_run_ready() {
         if [[ $(( $(date +%s) - started )) -ge "$ready_timeout" ]]; then
             printf 'simlease: the app was not up after %s s; stopping the run. Last lines of %s:\n' "$ready_timeout" "$log" >&2
             tail -n 30 "$log" >&2 || true
-            stop_run_processes "$run_dir"
+            stop_run_processes "$run_dir" || true
             return 1
         fi
         if [[ "$(date +%s)" -ge "$next_note" ]]; then
@@ -3302,6 +3559,28 @@ wait_until_run_ready() {
         fi
         sleep 1
     done
+}
+
+# After a run that never came up: release the lease when run took it for this
+# run (the supervisor already did when flutter failed), and say what happened
+# to the lease. Exits 1.
+give_back_failed_run() {
+    local run_dir="$1"
+    local token_file="$2"
+    local hashed_token="$3"
+    local device_name
+    device_name="$(jq -r '.deviceName // "the device"' "${run_dir}/run.json" 2>/dev/null || printf 'the device')"
+    run_json_update "$run_dir" 'if .ended == true then . else .ended = true | .endReason = "failed-to-start" end'
+    if [[ "$(jq -r '.leasedByRun // false' "${run_dir}/run.json" 2>/dev/null || true)" == "true" ]]; then
+        if find_metadata_by_token_hash "$hashed_token" >/dev/null; then
+            "$SCRIPT_PATH" release --token-file "$token_file" >/dev/null 2>&1 || true
+        fi
+        printf 'simlease: released the lease on %s that run took; fix the error, then run again with the same command\n' "$device_name" >&2
+    else
+        printf 'simlease: the lease in %s on %s stays yours; start again with --restart, or release it: simlease release --token-file %s\n' \
+            "$token_file" "$device_name" "$token_file" >&2
+    fi
+    exit 1
 }
 
 start_run() {
@@ -3334,6 +3613,7 @@ run_command() {
     local platform
     local -a flutter_command=()
     local line
+    local leased_by_run=false
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -3390,9 +3670,9 @@ run_command() {
                 printf 'Sent a %s to the app on %s\n' "${action/-/ }" "$(jq -r '.deviceName' "$metadata")"
                 return 0 ;;
             restart)
-                stop_run_processes "$run_dir"
+                stop_run_processes "$run_dir" || true
                 start_run "$run_dir"
-                wait_until_run_ready "$run_dir" "$ready_timeout" || exit 1
+                wait_until_run_ready "$run_dir" "$ready_timeout" || give_back_failed_run "$run_dir" "$token_file" "$hashed_token"
                 run_report "$run_dir" "$output_json"
                 return 0 ;;
         esac
@@ -3406,6 +3686,7 @@ run_command() {
         IFS= read -r token < "$token_file" || true
         hashed_token="$(token_hash "$token")"
         metadata="$(find_metadata_by_token_hash "$hashed_token")" || fail 'the new lease vanished'
+        leased_by_run=true
     elif [[ ${#acquire_args[@]} -gt 0 ]]; then
         printf 'simlease: reusing the lease in %s on %s; acquire options ignored\n' "$token_file" "$(jq -r '.deviceName' "$metadata")" >&2
     fi
@@ -3439,12 +3720,13 @@ run_command() {
         --arg startedAt "$(utc_timestamp "$(date +%s)")" \
         --argjson flutter "$(json_array ${flutter_command[@]+"${flutter_command[@]}"})" \
         --argjson args "$(json_array ${flutter_args[@]+"${flutter_args[@]}"})" \
+        --argjson leasedByRun "$leased_by_run" \
         '{platform: $platform, device: $device, deviceName: $deviceName, project: $project, tokenFile: $tokenFile,
           log: $log, sessionPid: (if $sessionPid == "" then null else ($sessionPid | tonumber) end),
           stopAtEpoch: $stopAtEpoch, stopAt: (if $stopAt == "" then null else $stopAt end), startedAt: $startedAt,
-          flutter: $flutter, args: $args}' > "${run_dir}/run.json"
+          flutter: $flutter, args: $args, leasedByRun: $leasedByRun}' > "${run_dir}/run.json"
     start_run "$run_dir"
-    wait_until_run_ready "$run_dir" "$ready_timeout" || exit 1
+    wait_until_run_ready "$run_dir" "$ready_timeout" || give_back_failed_run "$run_dir" "$token_file" "$hashed_token"
     run_report "$run_dir" "$output_json"
 }
 
@@ -3468,9 +3750,10 @@ stop_command() {
     initialize_directories
     hashed_token="$(token_hash "$token")"
     run_dir="$(run_dir_for_hash "$hashed_token")"
-    if run_supervisor_pid "$run_dir" >/dev/null; then
-        stop_run_processes "$run_dir"
+    # Also when the supervisor died and left flutter running.
+    if [[ -f "${run_dir}/run.json" ]] && stop_run_processes "$run_dir"; then
         stopped=true
+        run_json_update "$run_dir" 'if .ended == true then . else .ended = true | .endReason = "stopped" | .exitStatus = 143 end'
     fi
     if [[ "$stopped" == "true" ]]; then
         printf 'Stopped the run on %s\n' "$(jq -r '.deviceName' "${run_dir}/run.json" 2>/dev/null || printf 'the device')"
@@ -3515,6 +3798,7 @@ main() {
         __guard) shift; initialize_directories; guard_lease "$@" ;;
         __launchd-guard) shift; initialize_directories; launchd_guard_entry "$@" ;;
         __cleanup-stale) shift; initialize_directories; cleanup_stale_metadata_under_lock "$@" ;;
+        __shut-down-unleased) shift; initialize_directories; shut_down_unleased "$@" ;;
         __scale-and-acquire) shift; initialize_directories; scale_and_acquire "$@" ;;
         __android-scale-and-acquire) shift; initialize_directories; android_scale_and_acquire "$@" ;;
         __simslim-check) check_simslim ;;
