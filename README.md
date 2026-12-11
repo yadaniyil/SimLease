@@ -235,6 +235,8 @@ Only builds that are given `DERIVED_DATA_PATH` use it. `flutter run`, Xcode and 
 
 With parallel testing on, `xcodebuild test` runs each test worker on a copy of the leased Simulator ("Clone 1 of iPhone 1", "Clone 2 of …") in Xcode's testing device set, `~/Library/Developer/XCTestDevices` (`simctl --set testing`). It deletes them when the run ends. But a short `-only-testing` run can exit while it is still making another clone (seen with Xcode 26.5 and 27.1). That clone never boots and stays for good. Each is a copy-on-write copy of the whole Simulator: `du` shows it at full size, though most of its blocks are shared.
 
+To make the clones, xcodebuild first shuts the leased Simulator down, and it never boots it again. The next `simctl` call in the lease then fails with `Unable to lookup in current state: Shutdown`, as if someone had shut the device down under the lease. `simlease exec` puts it back: when its command ends, and CoreSimulator's log (`~/Library/Logs/CoreSimulator/CoreSimulator.log`) shows xcodebuild asked for that shutdown, it boots the Simulator again (a few seconds). The next `exec` waits for that boot. A shutdown you make yourself stays. Reboots are logged in `${TMPDIR}/simlease/reboot-after-clones.log`; `SIMLEASE_REBOOT_AFTER_CLONES=0` turns this off.
+
 - **Prevent it.** Give a run of one test or a few `-parallel-testing-enabled NO`. It makes no clones and tests on the leased Simulator itself. Keep the full suite parallel.
 - **Clean up.** `acquire`, `release` and `exec` start a clone sweep in the background, at most once every 10 minutes. A clone goes only when all of these hold:
   1. its name is `Clone N of …`;

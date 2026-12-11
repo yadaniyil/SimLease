@@ -65,6 +65,14 @@ POSTER_CACHE_MIN="${SIMLEASE_POSTER_CACHE_MIN:-100M}"
 POSTER_SWEEP_INTERVAL="${SIMLEASE_POSTER_SWEEP_INTERVAL:-10m}"
 POSTER_STAMP_PATH="${LEASE_ROOT}/poster-cache-sweep.stamp"
 POSTER_LOG_PATH="${LEASE_ROOT}/poster-cache.log"
+# Parallel testing makes xcodebuild shut the leased Simulator down to clone it,
+# and it never boots it again: the next simctl call in the lease then fails with
+# "Unable to lookup in current state: Shutdown". exec notices that from
+# CoreSimulator's log and boots the Simulator again (SIMLEASE_REBOOT_AFTER_CLONES=0
+# turns that off). What it boots goes to SIMLEASE_DIR/reboot-after-clones.log.
+CORESIMULATOR_LOG="${SIMLEASE_CORESIMULATOR_LOG:-${HOME}/Library/Logs/CoreSimulator/CoreSimulator.log}"
+REBOOT_LOG_PATH="${LEASE_ROOT}/reboot-after-clones.log"
+REBOOT_WAIT_SECONDS="${SIMLEASE_REBOOT_WAIT_SECONDS:-180}"
 RUNTIME_ROOT="${SIMLEASE_RUNTIME_DIR:-${TMPDIR:-/tmp}/simlease-runtime}"
 POOL_LOCK_PATH="${LOCK_DIR}/pool.lock"
 PRUNE_LOCK_PATH="${LOCK_DIR}/derived-data-prune.lock"
@@ -942,7 +950,7 @@ cleanup_stale_metadata_under_lock() {
     if [[ "$booted_by_simlease" == "true" ]]; then
         shutdown_device "$udid"
     fi
-    rm -f "$metadata"
+    rm -f "$metadata" "${SIGNAL_DIR}/${expected_token_hash}.log-offset" "${SIGNAL_DIR}/${expected_token_hash}.rebooting"
     remove_launchd_job "$guard_label"
     if [[ "$booted_by_simlease" == "true" ]]; then
         clean_posters_now "$udid" "$device_name" release || true
@@ -1046,7 +1054,8 @@ guard_cleanup() {
             clean_posters_now "$udid" "$device_name" release || true
         fi
     fi
-    rm -f "$ready_file" "$acknowledged_file" "$release_file"
+    rm -f "$ready_file" "$acknowledged_file" "$release_file" \
+        "${SIGNAL_DIR}/${hashed_token}.log-offset" "${SIGNAL_DIR}/${hashed_token}.rebooting"
 }
 
 guard_lease() {
@@ -1799,6 +1808,108 @@ release_lease() {
     fi
 }
 
+# Whether a Simulator is booted (CoreSimulator state 3), or, in the tests, has its marker.
+simulator_is_booted() {
+    local udid="$1"
+    if [[ -n "${SIMLEASE_TEST_DEVICE_STATE_DIR:-}" ]]; then
+        [[ -f "${SIMLEASE_TEST_DEVICE_STATE_DIR}/${udid}.booted" ]]
+        return
+    fi
+    [[ "$(plutil -extract state raw "${SIMULATOR_DEVICES_DIR}/${udid}/device.plist" 2>/dev/null || true)" == "3" ]]
+}
+
+simulator_is_down() {
+    local udid="$1"
+    if [[ -n "${SIMLEASE_TEST_DEVICE_STATE_DIR:-}" ]]; then
+        [[ ! -f "${SIMLEASE_TEST_DEVICE_STATE_DIR}/${udid}.booted" ]]
+        return
+    fi
+    simulator_is_shut_down "$udid"
+}
+
+coresimulator_log_size() {
+    /usr/bin/stat -f '%z' "$CORESIMULATOR_LOG" 2>/dev/null || printf '0'
+}
+
+# Whether xcodebuild (or Xcode) asked CoreSimulator to shut this Simulator
+# down since the log held $2 bytes. Parallel testing does that to clone it.
+xcode_shut_down_since() {
+    local udid="$1"
+    local offset="$2"
+    [[ -f "$CORESIMULATOR_LOG" && "$offset" =~ ^[0-9]+$ ]] || return 1
+    # A smaller log was rotated meanwhile: read all of the new one.
+    [[ "$(coresimulator_log_size)" -ge "$offset" ]] || offset=0
+    # Not a pipe: with pipefail, grep -q stopping early would fail tail.
+    grep -E -q "com\.apple\.dt\.(xcodebuild|Xcode)\[[0-9]+\][^:]*: Shutdown requested: .*\(${udid}, " \
+        < <(tail -c "+$(( offset + 1 ))" "$CORESIMULATOR_LOG" 2>/dev/null)
+}
+
+# Boots the leased Simulator again when xcodebuild shut it down to clone it
+# since the log held $4 bytes, and the lease still holds it. Quiet; never fails.
+# Arguments: token hash, UDID, name, log offset, and "say" to tell stderr.
+restore_after_test_clones() {
+    local hashed_token="$1"
+    local udid="$2"
+    local name="$3"
+    local offset="$4"
+    local say="${5:-}"
+    local marker="${SIGNAL_DIR}/${hashed_token}.rebooting"
+    local metadata
+    [[ "${SIMLEASE_REBOOT_AFTER_CLONES:-1}" != "0" ]] || return 0
+    simulator_is_down "$udid" || return 0
+    xcode_shut_down_since "$udid" "$offset" || return 0
+    metadata="$(find_metadata_by_token_hash "$hashed_token")" || return 0
+    [[ "$say" != "say" ]] || printf 'simlease: xcodebuild shut %s down to clone it for parallel testing; booting it again\n' "$name" >&2
+    : > "$marker"
+    boot_device "$udid" "$name" >/dev/null 2>&1 || true
+    rm -f "$marker"
+    # Released while it booted: the release found it shut down, so shut it down again.
+    if ! find_metadata_by_token_hash "$hashed_token" >/dev/null \
+        && [[ "$(jq -r '.bootedBySimLease // false' "$metadata" 2>/dev/null || printf 'false')" == "true" ]]; then
+        shutdown_device "$udid"
+        return 0
+    fi
+    # That shutdown is dealt with: a later one the lease holder makes itself stays.
+    coresimulator_log_size > "${SIGNAL_DIR}/${hashed_token}.log-offset" 2>/dev/null || true
+    printf '%s booted %s (%s) again after xcodebuild cloned it\n' "$(utc_timestamp "$(date +%s)")" "$udid" "$name" \
+        >> "$REBOOT_LOG_PATH" 2>/dev/null || true
+    trim_log "$REBOOT_LOG_PATH"
+}
+
+# Runs in the background while exec's command runs; restores the Simulator once it ends.
+watch_for_test_clones() {
+    local hashed_token="$1"
+    local watched_pid="$2"
+    local udid="$3"
+    local name="$4"
+    local offset="$5"
+    while kill -0 "$watched_pid" 2>/dev/null; do
+        [[ "$(ps -o stat= -p "$watched_pid" 2>/dev/null || true)" != Z* ]] || break
+        sleep 1
+    done
+    restore_after_test_clones "$hashed_token" "$udid" "$name" "$offset"
+}
+
+# Before exec's command: finish a restore the last command's watcher started,
+# or do it now if the watcher has not got to it yet.
+settle_after_test_clones() {
+    local hashed_token="$1"
+    local udid="$2"
+    local name="$3"
+    local marker="${SIGNAL_DIR}/${hashed_token}.rebooting"
+    local offset_file="${SIGNAL_DIR}/${hashed_token}.log-offset"
+    local deadline=$(( $(date +%s) + REBOOT_WAIT_SECONDS ))
+    if [[ -f "$marker" ]]; then
+        printf 'simlease: waiting while %s boots again after xcodebuild cloned it\n' "$name" >&2
+        while [[ -f "$marker" && "$(date +%s)" -lt "$deadline" ]]; do
+            sleep 0.5
+        done
+        return 0
+    fi
+    [[ -f "$offset_file" ]] || return 0
+    restore_after_test_clones "$hashed_token" "$udid" "$name" "$(cat "$offset_file" 2>/dev/null || printf 'x')" say
+}
+
 execute_with_lease() {
     local token=""
     local hashed_token
@@ -1837,6 +1948,15 @@ execute_with_lease() {
         SIMULATOR_NAME="$(jq -r '.deviceName' "$metadata")"
         DERIVED_DATA_PATH="$(jq -r '.derivedDataPath' "$metadata")"
         touch_derived_data "$metadata"
+        settle_after_test_clones "$hashed_token" "$SIMULATOR_UDID" "$SIMULATOR_NAME"
+        if [[ "${SIMLEASE_REBOOT_AFTER_CLONES:-1}" != "0" ]] && simulator_is_booted "$SIMULATOR_UDID"; then
+            # Where CoreSimulator's log stands now: a shutdown xcodebuild asks for
+            # later shows up after this point.
+            coresimulator_log_size > "${SIGNAL_DIR}/${hashed_token}.log-offset" 2>/dev/null || true
+            watch_for_test_clones "$hashed_token" "$$" "$SIMULATOR_UDID" "$SIMULATOR_NAME" \
+                "$(cat "${SIGNAL_DIR}/${hashed_token}.log-offset" 2>/dev/null || printf '0')" \
+                </dev/null >/dev/null 2>&1 &
+        fi
     fi
     # Without this, a `flutter run` longer than the TTL loses its Simulator:
     # the guard shuts it down the moment the lease expires.

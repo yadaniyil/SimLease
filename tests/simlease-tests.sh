@@ -25,6 +25,10 @@ unset SIMLEASE_SIMCTL SIMLEASE_TEST_DEVICE_SET_DIR SIMLEASE_TEST_PS SIMLEASE_TES
 # device folders.
 export SIMLEASE_POSTER_CLEAN=0
 unset SIMLEASE_TEST_SIMULATOR_DEVICES_DIR SIMLEASE_POSTER_CACHE_MIN SIMLEASE_POSTER_SWEEP_INTERVAL
+# exec reads CoreSimulator's log for xcodebuild shutting a leased Simulator
+# down; the tests give it a fake log of their own.
+export SIMLEASE_CORESIMULATOR_LOG="${TEST_ROOT}/CoreSimulator.log"
+unset SIMLEASE_REBOOT_AFTER_CLONES SIMLEASE_REBOOT_WAIT_SECONDS
 mkdir -p "$SIMLEASE_SERVE_SIM_STATE_DIR" "$SIMLEASE_WORKSPACE"
 
 # macOS /bin/bash 3.2 ignores `set -e` when `[[ ... ]]` fails, so every
@@ -1223,6 +1227,70 @@ SH
     # The tests' fake Simulators never reach the real device folders.
     [[ "$(SIMLEASE_TEST_SIMULATOR_DEVICES_DIR='' "$LEASE_TOOL" clean-posters --dry-run)" == Skipped:* ]] \
         || fail 'clean-posters ran with fake Simulators and no fake device folders'
+)
+
+# Parallel testing makes xcodebuild shut the leased Simulator down to clone it.
+# exec boots it again when CoreSimulator's log shows xcodebuild asked for that
+# shutdown, and leaves every other shutdown alone. A boot is a marker file.
+(
+    REBOOT_ROOT="${TEST_ROOT}/reboot"
+    export SIMLEASE_DIR="${REBOOT_ROOT}/leases"
+    export SIMLEASE_TEST_DEVICE_STATE_DIR="${REBOOT_ROOT}/device-state"
+    export SIMLEASE_CORESIMULATOR_LOG="${REBOOT_ROOT}/CoreSimulator.log"
+    export SIMLEASE_TEST_TOTAL_MEMORY_MB=32768
+    export SIMLEASE_TEST_FREE_MEMORY_PERCENT=50
+    export SIMLEASE_MAX_BOOTED_SIMULATORS=4
+    CLONED='C1000000-0000-0000-0000-000000000001'
+    export SIMLEASE_SHUTDOWN_DEVICES="${CLONED}"$'\tiPhone Clone Source'
+    MARKER="${SIMLEASE_TEST_DEVICE_STATE_DIR}/${CLONED}.booted"
+    REBOOT_LOG="${SIMLEASE_DIR}/reboot-after-clones.log"
+    mkdir -p "$SIMLEASE_TEST_DEVICE_STATE_DIR"
+    printf 'Dec 11 15:00:00 Mac CoreSimulatorService[1] <Debug>: older lines\n' > "$SIMLEASE_CORESIMULATOR_LOG"
+    REBOOT_TOKEN=''
+    trap '[[ -z "$REBOOT_TOKEN" ]] || "$LEASE_TOOL" release --token "$REBOOT_TOKEN" >/dev/null 2>&1 || true' EXIT
+    export XCODEBUILD_SHUTDOWN="printf '%s\n' 'Dec 11 15:23:19 Mac com.apple.dt.xcodebuild[89419] <Debug>: Shutdown requested: iPhone Clone Source (${CLONED}, iOS 27.0, Booted)' >> '${SIMLEASE_CORESIMULATOR_LOG}'"
+    wait_for_marker() {
+        for _ in $(seq 1 50); do
+            [[ ! -f "$MARKER" ]] || return 0
+            sleep 0.2
+        done
+        return 1
+    }
+
+    REBOOT_LEASE="$("$LEASE_TOOL" acquire --owner clones --device "$CLONED" --boot-if-needed --ttl 120 --json)"
+    REBOOT_TOKEN="$(jq -r '.token' <<<"$REBOOT_LEASE")"
+    [[ -f "$MARKER" ]] || fail 'the lease did not boot its Simulator'
+
+    # xcodebuild shut it down during the command: booted again once the command ends.
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- sh -c "rm -f '$MARKER'; $XCODEBUILD_SHUTDOWN"
+    wait_for_marker || fail 'exec did not boot the Simulator xcodebuild shut down to clone it'
+    grep -q "booted ${CLONED} (iPhone Clone Source) again" "$REBOOT_LOG" || fail 'the reboot was not logged'
+
+    # A shutdown the lease holder makes itself stays, also through the next exec.
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- rm -f "$MARKER"
+    sleep 2
+    [[ ! -f "$MARKER" ]] || fail 'exec booted a Simulator the lease holder shut down'
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- true
+    [[ ! -f "$MARKER" ]] || fail 'the next exec booted a Simulator the lease holder shut down'
+
+    # SIMLEASE_REBOOT_AFTER_CLONES=0 leaves it shut down; the next exec still boots
+    # it before its command runs, and says so.
+    "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- touch "$MARKER"
+    SIMLEASE_REBOOT_AFTER_CLONES=0 "$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- sh -c "rm -f '$MARKER'; $XCODEBUILD_SHUTDOWN"
+    sleep 2
+    [[ ! -f "$MARKER" ]] || fail 'SIMLEASE_REBOOT_AFTER_CLONES=0 still booted the Simulator'
+    STATE="$("$LEASE_TOOL" exec --token "$REBOOT_TOKEN" -- sh -c "test -f '$MARKER' && echo booted" 2>"${REBOOT_ROOT}/exec.err")"
+    [[ "$STATE" == 'booted' ]] || fail 'the next exec did not boot the Simulator before its command'
+    grep -q 'xcodebuild shut iPhone Clone Source down to clone it' "${REBOOT_ROOT}/exec.err" || fail 'exec did not say why it booted the Simulator'
+
+    # Release removes the lease's reboot state.
+    "$LEASE_TOOL" release --token "$REBOOT_TOKEN" >/dev/null
+    REBOOT_TOKEN=''
+    for _ in $(seq 1 50); do
+        compgen -G "${SIMLEASE_DIR}/signals/*.log-offset" >/dev/null || break
+        sleep 0.2
+    done
+    ! compgen -G "${SIMLEASE_DIR}/signals/*.log-offset" >/dev/null || fail 'release left the reboot state behind'
 )
 
 printf 'simulator lease tests passed\n'
